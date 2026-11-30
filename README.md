@@ -1,11 +1,12 @@
 # AI Quota Keeper
 
-在固定時間（預設台灣時間 **07:00 / 12:30 / 18:00 / 23:30**）各對 Codex CLI 與 Claude Code CLI 送出一次 `hi`，
+在固定時間（預設台灣時間 **07:00 / 12:05 / 17:10 / 22:15**）各對 Codex CLI 與 Claude Code CLI 送出一次 `hi`，
 讓 5 小時額度視窗按固定節奏開始計時；並在券即將於下一個排程前到期時，自動兌換 Codex 與 Claude 的 Reset 券。
 
 ## 需求
 - Linux / WSL2（systemd user timer）、Python 3.11+
 - 已登入的 `codex` 與／或 `claude` CLI
+- Codex 和 Claude 優先用 `~/.local/bin/` 的安裝入口。觸發時若找不到或無法啟動，會改試 nvm 裡的 CLI。Codex 也可透過系統 `PATH` 執行。
 
 ## 安裝
 ```bash
@@ -15,11 +16,14 @@ cp config.example.toml config.toml   # 視需要修改
 ```
 WSL2 若會被閒置回收，可另設 Windows 排程備援，見 [docs/WINDOWS_SCHEDULER_TASK.md](docs/WINDOWS_SCHEDULER_TASK.md)。
 
+更新既有安裝時，請將本機 `config.toml` 的 `triggers` 改成 `["07:00", "12:05", "17:10", "22:15"]`，
+再執行 `./scripts/install.sh` 重新載入計時器。
+
 ## 指令
 ```bash
 ./ai-quota-keeper status [--json] [--cached]
 ./ai-quota-keeper health | history | credits | logs [--errors]
-./ai-quota-keeper dry-run [--now 2026-11-30T18:00:00+08:00]   # 模擬 Reset 判斷，不兌換
+./ai-quota-keeper dry-run [--now 2026-11-30T17:10:00+08:00]   # 模擬 Reset 判斷，不兌換
 ./ai-quota-keeper test-hi                                     # 真實送出 hi，不兌換
 ./scripts/status.sh | uninstall.sh
 .venv/bin/pytest -v

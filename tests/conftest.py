@@ -79,10 +79,10 @@ def snap(credits, count=None, ok=True, windows=(), acct="acct1", provider="codex
 
 @pytest.fixture
 def make_deps(cfg, store, tmp_path, monkeypatch):
-    (tmp_path / "bin").mkdir()
-    for n in ("codex", "claude"):
-        f = tmp_path / "bin" / n
-        f.write_text("#!/bin/sh\n"); f.chmod(0o755)
+    for f in (tmp_path / "bin" / "codex", tmp_path / ".local" / "bin" / "claude"):
+        f.parent.mkdir(parents=True)
+        f.write_text("#!/bin/sh\n")
+        f.chmod(0o755)
 
     def _make(now, runner=None, codex=None, claude=None, client=None):
         env = {"HOME": str(tmp_path), "PATH": str(tmp_path / "bin")}

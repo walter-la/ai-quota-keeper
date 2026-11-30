@@ -151,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--cli", choices=["codex", "claude"]); h.add_argument("--json", action="store_true")
     c = sub.add_parser("credits", help="只讀取券資訊"); c.add_argument("--json", action="store_true")
     dr = sub.add_parser("dry-run", help="模擬 Reset 判斷（不兌換）")
-    dr.add_argument("--now", help="模擬時間 ISO8601，例如 2026-11-17T12:30:00+08:00")
+    dr.add_argument("--now", help="模擬時間 ISO8601，例如 2026-11-17T12:05:00+08:00")
     sub.add_parser("test-hi", help="真實呼叫兩個 CLI 的 hi（不兌換）")
     lg = sub.add_parser("logs", help="查看最近日誌"); lg.add_argument("--lines", type=int, default=30)
     lg.add_argument("--errors", action="store_true")

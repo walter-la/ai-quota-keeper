@@ -15,10 +15,10 @@ for u in ai-quota-keeper.service ai-quota-keeper.timer; do
 done
 
 echo "== 驗證 OnCalendar =="
-for t in "07:00:00" "12:30:00" "18:00:00" "23:30:00"; do
-  systemd-analyze calendar "*-*-* $t Asia/Taipei" | grep -E "Normalized|Next elapse|\(in UTC\)" | sed 's/^/  /'
-done
-systemd-analyze --user verify "$UNIT_DIR/ai-quota-keeper.service" "$UNIT_DIR/ai-quota-keeper.timer" || true
+while IFS= read -r calendar; do
+  systemd-analyze calendar "$calendar"
+done < <(sed -n 's/^OnCalendar=//p' "$UNIT_DIR/ai-quota-keeper.timer")
+systemd-analyze --user verify "$UNIT_DIR/ai-quota-keeper.service" "$UNIT_DIR/ai-quota-keeper.timer"
 
 systemctl --user daemon-reload
 systemctl --user enable ai-quota-keeper.timer

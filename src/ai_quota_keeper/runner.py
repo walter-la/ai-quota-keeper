@@ -1,6 +1,7 @@
 """安全的子行程執行（無 shell）與 CLI 觸發器。"""
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import signal
@@ -8,7 +9,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Iterator, Protocol
 
 from .models import CliResult, CliStatus
 
@@ -35,8 +36,10 @@ def subprocess_runner(cmd: list[str], *, cwd: Path, timeout: float,
         p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              start_new_session=True)
-    except FileNotFoundError:
-        return ProcResult(None, "", f"command not found: {cmd[0]}", not_found=True)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.EACCES, errno.ENOEXEC):
+            raise
+        return ProcResult(None, "", f"無法啟動 {cmd[0]}: {exc.strerror}", not_found=True)
     try:
         out, err = p.communicate(timeout=timeout)
         return ProcResult(p.returncode, out, err)
@@ -87,20 +90,32 @@ def resolve_env(base: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def find_executable(name: str, env: dict[str, str]) -> str | None:
-    """解析 CLI 路徑。先找 nvm 安裝的最新版（避免排程環境 PATH 精簡時抓到舊版），
-    再依 PATH，最後 ~/.local/bin。"""
-    home = Path(env.get("HOME", ""))
-    nvm = sorted((home / ".nvm/versions/node").glob("*/bin"), reverse=True) if env.get("HOME") else []
-    for d in nvm:
-        if (d / name).exists():
-            return str(d / name)
-    found = shutil.which(name, path=env.get("PATH"))
+    return next(executable_candidates(name, env), None)
+
+
+def executable_candidates(name: str, env: dict[str, str]) -> Iterator[str]:
+    """先查使用者的安裝入口，再查 nvm。Codex 也可透過 PATH 或系統目錄執行。"""
+    home = Path(env.get("HOME") or Path.home())
+    local_bin = home / ".local" / "bin"
+    nvm_bins = sorted((home / ".nvm/versions/node").glob("*/bin"), reverse=True)
+    user_bins = [local_bin, *nvm_bins]
+    for directory in user_bins:
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            # 保留安裝器管理的連結，讓下一次執行跟隨原生更新。
+            yield str(candidate)
+
+    if name == "claude":
+        return
+
+    path = env.get("PATH", os.defpath)
+    remaining_path = os.pathsep.join(d for d in path.split(os.pathsep) if Path(d) not in user_bins)
+    found = shutil.which(name, path=remaining_path)
     if found:
-        return found
-    for d in (home / ".local/bin", Path("/usr/local/bin")):
-        if (d / name).exists():
-            return str(d / name)
-    return None
+        yield found
+    system_cli = Path("/usr/local/bin") / name
+    if found != str(system_cli) and system_cli.is_file() and os.access(system_cli, os.X_OK):
+        yield str(system_cli)
 
 
 def with_node_path(env: dict[str, str], exe: str) -> dict[str, str]:

@@ -111,6 +111,48 @@ def test_different_home_path_env(make_deps, tmp_path):
     assert str(bin2) in r.calls[0][3]["PATH"]
 
 
+@pytest.mark.parametrize("name", ["codex", "claude"])
+def test_local_launcher_precedes_nvm_and_path(make_deps, tmp_path, name):
+    d = make_deps(T)
+    launcher = tmp_path / ".local" / "bin" / name
+    installed = tmp_path / "installed-cli"
+    installed.write_text("#!/bin/sh\n")
+    installed.chmod(0o755)
+    launcher.parent.mkdir(exist_ok=True)
+    launcher.unlink(missing_ok=True)
+    launcher.symlink_to(installed)
+    nvm = tmp_path / ".nvm" / "versions" / "node" / "v22.16.0" / "bin" / name
+    nvm.parent.mkdir(parents=True)
+    nvm.symlink_to(installed)
+
+    assert R.find_executable(name, d.env) == str(launcher)
+    launcher.unlink()
+    assert R.find_executable(name, d.env) == str(nvm)
+    launcher.symlink_to(tmp_path / "missing-cli")
+    assert R.find_executable(name, d.env) == str(nvm)
+
+
+@pytest.mark.parametrize("name, provider", [("codex", codex_p), ("claude", claude_p)])
+def test_run_hi_falls_back_when_local_cli_cannot_start(make_deps, tmp_path, name, provider):
+    d = make_deps(T)
+    launcher = tmp_path / ".local" / "bin" / name
+    launcher.write_text("#!/no/such/interpreter\n")
+    launcher.chmod(0o755)
+    nvm = tmp_path / ".nvm" / "versions" / "node" / "v22.16.0" / "bin" / name
+    nvm.parent.mkdir(parents=True)
+    nvm.write_text("#!/bin/sh\nexit 0\n")
+    nvm.chmod(0o755)
+    options = dict(cwd=tmp_path, timeout=1, env=d.env, runner=R.subprocess_runner, now=d.clock)
+    spec = getattr(d.cfg, name)
+
+    result = provider.run_hi(spec, **options)
+    assert result.status == CliStatus.SUCCESS and result.command[0] == str(nvm)
+
+    launcher.write_text("#!/bin/sh\necho unauthorized >&2\nexit 1\n")
+    result = provider.run_hi(spec, **options)
+    assert result.status == CliStatus.AUTH_ERROR and result.command[0] == str(launcher)
+
+
 # ---- 排程層：去重、missed、鎖、復原 ----
 def test_duplicate_slot_not_run_twice(make_deps):
     r = FakeRunner(); d = make_deps(T, runner=r)
