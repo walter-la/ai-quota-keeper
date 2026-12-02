@@ -55,6 +55,7 @@ def credits_info(snap: CreditsSnapshot, d: Deps, now: datetime) -> dict:
             "nearest_expiry": _fmt(snap.nearest_expiry(), cfg),
             "next_redemption_decision": _fmt(point, cfg),
             "redeem_at_current_slot": any(x.redeem for x in decs),
+            "reset_timer_preview": [_fmt(t, cfg) for t in sorted({x.schedule_at for x in decs if x.schedule_at})],
             "redemption_support": snap.redemption_support,
             "usage_windows": windows,
             "credits": [{"id_tail": c.id[-6:], "status": c.status, "type": c.reset_type,
@@ -119,7 +120,9 @@ def render_status(s: dict) -> str:
                      + ("" if c.get("details_available", True) else "（僅總數，無明細）"))
             L.append(f"  Nearest Credit Expiry: {c.get('nearest_expiry') or 'n/a'}")
             L.append(f"  Next Redemption Decision Slot: {c.get('next_redemption_decision') or 'n/a'}"
-                     + ("   ← 本時段即需判斷兌換" if c.get("redeem_at_current_slot") else ""))
+                     + ("   ← 已進入可兌換時間" if c.get("redeem_at_current_slot") else ""))
+            for when in c.get("reset_timer_preview", []):
+                L.append(f"  Reset Timer Preview: {when}")
             for w, v in (c.get("usage_windows") or {}).items():
                 L.append(f"  Usage Window {w}: used {v['used_percent']}% resets {v['resets_at']}"
                          "  (平台額度視窗，非 Reset 券)")

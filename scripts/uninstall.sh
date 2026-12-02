@@ -3,6 +3,7 @@
 set -euo pipefail
 UNIT_DIR="$HOME/.config/systemd/user"
 systemctl --user disable --now ai-quota-keeper.timer 2>/dev/null || true
+systemctl --user stop 'ai-quota-keeper-reset-*.timer' 'ai-quota-keeper-reset-*.service' 2>/dev/null || true
 systemctl --user stop ai-quota-keeper.service 2>/dev/null || true
 rm -f "$UNIT_DIR/ai-quota-keeper.service" "$UNIT_DIR/ai-quota-keeper.timer"
 systemctl --user daemon-reload

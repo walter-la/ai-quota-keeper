@@ -4,14 +4,16 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Config, load_config
 from .logging_setup import setup_logging
 from .models import CliStatus
-from .orchestrator import Deps, run_scheduled, run_test_hi
+from .orchestrator import Deps, run_reset_once, run_scheduled, run_test_hi
 from .redemption.policy import evaluate
+from .reset_timer import ResetTimer
 from .scheduler import next_trigger, previous_trigger
 from .state_store import StateStore
 from .status import collect_status, credits_info, health_checks, render_status
@@ -93,7 +95,10 @@ def cmd_dry_run(a, d: Deps) -> int:
         print(f"  {name}: 可用券 {snap.available_count}，兌換支援 {snap.redemption_support}")
         for x in decs:
             exp = x.expires_at.astimezone(cfg.tz).strftime("%F %T") if x.expires_at else "-"
-            print(f"    …{x.credit_id[-6:] or '(無明細)'} 到期 {exp} → {'會兌換' if x.redeem else '不兌換'}：{x.reason}")
+            action = "會兌換" if x.redeem else "不兌換"
+            if x.schedule_at is not None:
+                action = f"會安排一次性排程 {x.schedule_at.astimezone(cfg.tz):%F %T}"
+            print(f"    …{x.credit_id[-6:] or '(無明細)'} 到期 {exp} → {action}：{x.reason}")
         if not decs:
             print("    無券")
     print("[DRY-RUN] 未發送任何 consume 請求。")
@@ -113,6 +118,25 @@ def cmd_test_hi(a, d: Deps) -> int:
 
 
 def cmd_logs(a, d: Deps) -> int:
+    if a.resets:
+        records = deque(maxlen=max(0, a.lines))
+        path = d.cfg.logs_dir / "trigger.jsonl"
+        for file in [*(path.with_suffix(f".jsonl.{i}") for i in range(5, 0, -1)), path]:
+            try:
+                with file.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        try:
+                            record = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if (record.get("event") in ("reset_timer", "reset_once")
+                                or (record.get("event") == "scheduled_run" and any(
+                                    credit.get("attempts") for credit in record.get("credits", {}).values()))):
+                            records.append(record)
+            except FileNotFoundError:
+                continue
+        print("\n".join(json.dumps(r, ensure_ascii=False) for r in records) or "(尚無 Reset 紀錄)")
+        return 0
     path = d.cfg.logs_dir / ("error.log" if a.errors else "application.log")
     lines = path.read_text(encoding="utf-8").splitlines()[-a.lines:] if path.exists() else []
     print(f"--- {path} (最後 {len(lines)} 行) ---")
@@ -129,6 +153,19 @@ def cmd_run_scheduled(a, d: Deps) -> int:
     rec = run_scheduled(d, mode="production", allow_live=True)
     print(json.dumps({k: rec.get(k) for k in ("slot", "result", "reason")}, ensure_ascii=False))
     return 0 if rec["result"] in ("success", "skipped", "missed") else 1
+
+
+def _aware_datetime(value: str) -> datetime:
+    result = datetime.fromisoformat(value)
+    if result.utcoffset() is None:
+        raise argparse.ArgumentTypeError("時間必須附上時區")
+    return result
+
+
+def cmd_run_reset_once(a, d: Deps) -> int:
+    rec = run_reset_once(d, ResetTimer(a.provider, a.expires_at, a.next_trigger))
+    print(json.dumps({k: rec.get(k) for k in ("unit", "result", "reason")}, ensure_ascii=False))
+    return int(rec["result"] == "failed")
 
 
 def cmd_repin(a, d: Deps) -> int:
@@ -154,15 +191,22 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--now", help="模擬時間 ISO8601，例如 2026-11-17T12:05:00+08:00")
     sub.add_parser("test-hi", help="真實呼叫兩個 CLI 的 hi（不兌換）")
     lg = sub.add_parser("logs", help="查看最近日誌"); lg.add_argument("--lines", type=int, default=30)
-    lg.add_argument("--errors", action="store_true")
-    sub.add_parser("run-scheduled", help="【systemd 專用】執行目前時段；唯一可真實兌換的入口")
+    log_mode = lg.add_mutually_exclusive_group()
+    log_mode.add_argument("--errors", action="store_true")
+    log_mode.add_argument("--resets", action="store_true")
+    sub.add_parser("run-scheduled", help="【排程專用】執行目前固定時段和 Reset 判斷")
+    once = sub.add_parser("run-reset-once", help="【systemd 專用】重新查券並執行一次性 Reset")
+    once.add_argument("provider", choices=("codex", "claude"))
+    once.add_argument("expires_at", type=_aware_datetime)
+    once.add_argument("next_trigger", type=_aware_datetime)
     sub.add_parser("repin-account", help="重新綁定 Codex 帳號")
     return p
 
 
 HANDLERS = {"status": cmd_status, "health": cmd_health, "history": cmd_history,
             "credits": cmd_credits, "dry-run": cmd_dry_run, "test-hi": cmd_test_hi,
-            "logs": cmd_logs, "run-scheduled": cmd_run_scheduled, "repin-account": cmd_repin}
+            "logs": cmd_logs, "run-scheduled": cmd_run_scheduled, "run-reset-once": cmd_run_reset_once,
+            "repin-account": cmd_repin}
 
 
 def main(argv: list[str] | None = None, deps: Deps | None = None) -> int:

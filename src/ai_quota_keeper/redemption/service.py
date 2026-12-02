@@ -31,19 +31,20 @@ def _any_usage(snap: CreditsSnapshot) -> bool:
 def run_redemption(provider: str, fetch: Callable[[], CreditsSnapshot], client: RedemptionClient,
                    store: StateStore, now_fn: Callable[[], datetime], slot: str,
                    next_trigger: datetime, account_ok: bool = True,
-                   max_attempts: int = 3) -> RedemptionReport:
-    snap = fetch()
+                   max_attempts: int = 3, *, initial_snapshot: CreditsSnapshot | None = None,
+                   target_expiry: datetime | None = None) -> RedemptionReport:
+    snap = initial_snapshot if initial_snapshot is not None else fetch()
     rep = RedemptionReport(provider, snap)
     if not snap.ok:
         rep.note = f"無法讀取券資訊：{snap.error}"
         return rep
     if not account_ok:
         rep.note = "帳號與已綁定帳號不符，保守不兌換（用 repin-account 重新綁定）"
-        rep.decisions = evaluate(snap, now_fn(), next_trigger)
+        rep.decisions = evaluate(snap, now_fn(), next_trigger, target_expiry=target_expiry)
         return rep
     for _ in range(max_attempts):
         now = now_fn()
-        decisions = evaluate(snap, now, next_trigger)
+        decisions = evaluate(snap, now, next_trigger, target_expiry=target_expiry)
         rep.decisions = decisions
         target = next((d for d in decisions if d.redeem
                        and not store.credit_done(provider, d.credit_id)
@@ -70,5 +71,8 @@ def run_redemption(provider: str, fetch: Callable[[], CreditsSnapshot], client: 
         if not snap.ok or not _any_usage(snap):
             break                      # 沒有可重置的額度，不再消耗
     if not rep.attempts and rep.note is None:
-        rep.note = "無符合條件的券" if not any(d.redeem for d in rep.decisions) else "券已處理過"
+        if target_expiry is not None and not rep.decisions:
+            rep.note = "重新查詢後找不到該到期時間的券（可能已手動兌換）"
+        else:
+            rep.note = "無符合條件的券" if not any(d.redeem for d in rep.decisions) else "券已處理過"
     return rep

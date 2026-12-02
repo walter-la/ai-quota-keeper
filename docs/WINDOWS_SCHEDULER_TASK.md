@@ -7,6 +7,8 @@ Ubuntu 的 systemd user timer 已啟用，但 WSL2 在沒有任何 Windows 端�
 此時 Linux timer 無法在 07:00 / 12:05 / 17:10 / 22:15 準時觸發，且依需求 `Persistent=false` 不補跑。
 Windows Task Scheduler 可以在指定時間用 `wsl.exe` 喚起 WSL2 並執行同一個入口。
 
+Windows 備援只負責這四班固定排程。兩班之間的一次性 Reset 必須由 WSL 裡同一個 Linux 使用者的 systemd 管理員建立和執行。若 WSL 或該管理員在執行前重啟，等下一班固定排程重新查券。可用 `./ai-quota-keeper logs --resets` 查看建立結果。
+
 ## 環境事實
 | 項目 | 值 |
 |---|---|
@@ -55,4 +57,4 @@ wsl.exe -d <DISTRO> --user <USER> --cd <PROJECT_ROOT> -- ./ai-quota-keeper statu
 wsl.exe -d <DISTRO> --user <USER> --cd <PROJECT_ROOT> -- ./ai-quota-keeper history --limit 10
 ```
 排程時間到之後，`history` 應出現 `來源=scheduled` 的 codex/claude 各一筆。
-**不要**在驗證時手動執行 `run-scheduled`：在排程時段內執行會真正走正式流程（含符合條件時的 Codex Reset 兌換）。
+驗證時使用上述唯讀指令。`run-scheduled` 和 `run-reset-once` 是正式排程入口，符合條件時可能兌換 Codex 或 Claude 的 Reset 券。

@@ -1,14 +1,16 @@
 import logging
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
-from ai_quota_keeper import runner as R
+from ai_quota_keeper import orchestrator, runner as R
 from ai_quota_keeper.models import CliStatus
 from ai_quota_keeper.orchestrator import global_lock, run_scheduled, run_test_hi
 from ai_quota_keeper.providers import claude as claude_p, codex as codex_p
+from ai_quota_keeper.redemption.mock import MockRedemptionClient
 from ai_quota_keeper.runner import ProcResult
-from conftest import FakeProvider, FakeRunner, tpe, snap
+from conftest import FakeProvider, FakeRunner, credit, snap, tpe
 
 T = tpe(2026, 11, 17, 7, 0, 5)
 
@@ -165,6 +167,51 @@ def test_missed_slot_is_not_backfilled(make_deps):
     r = FakeRunner(); d = make_deps(tpe(2026, 11, 17, 7, 10), runner=r)
     rec = run_scheduled(d)
     assert rec["result"] == "missed" and not r.calls
+
+
+@pytest.mark.parametrize("earlier, due, following, expires", [
+    pytest.param(tpe(2026, 11, 17, 12, 5), tpe(2026, 11, 17, 17, 10),
+                 tpe(2026, 11, 17, 22, 15), tpe(2026, 11, 17, 21, 0), id="between-triggers"),
+    pytest.param(tpe(2026, 11, 17, 12, 5), tpe(2026, 11, 17, 17, 10),
+                 tpe(2026, 11, 17, 22, 15), tpe(2026, 11, 17, 22, 15), id="daytime-boundary"),
+    pytest.param(tpe(2026, 11, 17, 17, 10), tpe(2026, 11, 17, 22, 15),
+                 tpe(2026, 11, 18, 7, 0), tpe(2026, 11, 17, 22, 15, 1), id="after-evening-trigger"),
+    pytest.param(tpe(2026, 11, 17, 17, 10), tpe(2026, 11, 17, 22, 15),
+                 tpe(2026, 11, 18, 7, 0), tpe(2026, 11, 18, 7, 0), id="overnight-boundary"),
+])
+def test_scheduled_handles_both_providers_at_last_slot(make_deps, monkeypatch, earlier, due, following, expires):
+    codex = FakeProvider(snap([credit("codex-coupon", exp=expires)]))
+    claude = FakeProvider(snap([
+        credit("claude-coupon", exp=expires, rtype="claudeLimitReset", provider="claude"),
+    ], provider="claude"))
+    codex_client = MockRedemptionClient()
+    claude_client = MockRedemptionClient()
+    deps = make_deps(earlier, codex=codex, claude=claude, client=codex_client)
+    deps.claude_client = claude_client
+    timers = []
+    monkeypatch.setattr(orchestrator, "schedule_reset", lambda timer, *_: timers.append(timer))
+
+    early_run = run_scheduled(deps, allow_live=True)
+    assert early_run["result"] == "success"
+    assert early_run["next_trigger"] == due.isoformat()
+    assert not codex_client.calls and not claude_client.calls
+    assert not timers
+
+    deps.clock.t = due
+    due_run = run_scheduled(deps, allow_live=True)
+    assert due_run["result"] == "success"
+    assert due_run["next_trigger"] == following.isoformat()
+    if expires > due + timedelta(minutes=5):
+        assert not codex_client.calls and not claude_client.calls
+        assert [timer.provider for timer in timers] == ["codex", "claude"]
+        deps.clock.t = expires - timedelta(minutes=5)
+        for timer in timers:
+            assert timer.next_trigger == following
+            assert orchestrator.run_reset_once(deps, timer)["result"] == "attempted"
+    else:
+        assert not timers
+    assert [credit_id for credit_id, _ in codex_client.calls] == ["codex-coupon"]
+    assert [credit_id for credit_id, _ in claude_client.calls] == ["claude-coupon"]
 
 
 def test_global_lock_prevents_overlap(make_deps, cfg):

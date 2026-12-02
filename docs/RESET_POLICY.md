@@ -5,10 +5,14 @@
 - **Redeemable reset credit**：平台授予、可主動兌換、帶到期時間的免費 Reset 券。本系統只處理這一種。
 
 ## 兌換規則（`redemption/policy.py`）
-`now < expires_at <= next_trigger`，且券 `status=available`、未暫停、已生效、`resetType=codexRateLimits`。
-- 到期時間剛好等於下一排程 → 現在兌換（避免邊界風險）。
+固定排程先檢查可用、未暫停、已生效且種類正確的券，再送出兩個 CLI 的 `hi`，避免等 `hi` 完成後才處理即將到期的券。以查券後的時間 `now` 判斷，並保留下一班固定排程的表定時間 `next_trigger` 作為上限。
+- `now < expires_at <= next_trigger` 且剩餘時間不超過 5 分鐘，這一班直接嘗試兌換。剛好剩 5 分鐘也符合。
+- 同樣會在下一班前或剛好在該班到期，但還剩超過 5 分鐘時，為該平台與到期時間建立 systemd 使用者一次性排程，執行時間為 `expires_at - 5 分鐘`。同一平台、相同到期時間的券共用一個排程。
+- 到期晚於下一班固定排程的券留到之後判斷。
+- 一次性排程只處理 Reset，不會對 Codex 或 Claude 送出 `hi`。若提早醒來，最多等待 60 秒到原定時間後再查券。等待後仍早於原定時間或時間差超過 60 秒時，記錄跳過。一次性任務不會再建立排程。執行時重新查詢，僅嘗試兌換該平台、該到期時間且仍符合上述條件的券。原本的券若已手動用掉或已過期，會留下跳過紀錄。
 - 無到期時間、僅有總數無明細、讀取失敗、種類不符、帳號與綁定不符 → 保守不兌換並記錄原因。
 - 多張券依 `expires_at` 由早到晚（同時到期以 id 排序）；每次嘗試後重新查詢；僅在 `reset` 成功且仍有已使用額度時才考慮下一張。
+- `ai-quota-keeper logs --resets` 可查排程建立結果、預定與實際執行時間、判斷及兌換結果。一次性排程由目前的 systemd 使用者管理員保管，重啟管理員或 WSL 後需等下一班固定排程重新查券。
 
 ## 冪等與不確定結果
 - 每次兌換先寫入 SQLite（`redemptions`，state=pending）再呼叫 consume。
@@ -17,7 +21,7 @@
 - `timeout` / `authError` / `unexpected` → 結果不確定，保持 pending；下次**重用同一把 idempotency key**。
 
 ## 防止誤兌換（多層）
-1. 只有 `run-scheduled`（systemd / Windows 排程唯一入口）會建立 `LiveRedemptionClient(mode=production, allow_live=True)`。
+1. 只有 `run-scheduled`（固定排程）和 `run-reset-once`（一次性排程）會建立可真實兌換的 client。
 2. `status / credits / dry-run / test-hi / history / logs / health / install` 不建立任何可兌換 client。
 3. `LiveRedemptionClient` 在 pytest 執行中或設定 `AI_QUOTA_KEEPER_FORBID_CONSUME` 時一律拒絕。
 4. 測試 fixture 會封鎖真實 `codex app-server` 啟動。
@@ -28,5 +32,5 @@
 - 兌換：`POST /api/organizations/{organizationUuid}/reset_rate_limits`，body `{"program":"cedar_ember","grant_id":<券 id>,"request_id":<idempotency key>}`。
   回應 `result`：`reset` / `already_used` 視為已消耗；`not_limited` / `ineligible` / `cooldown` 視為未消耗，之後可用新 key 重試；
   逾時、HTTP 錯誤、未知結果視為不確定，下次重用同一把 key。
-- 判斷規則與 Codex 相同（`now < expires_at <= next_trigger` 才兌換），防護層也相同（只有 `run-scheduled` 會建立可兌換的 client）。
+- 判斷規則和可執行兌換的入口與 Codex 相同。Codex 券種類為 `codexRateLimits`，Claude 券種類為 `claudeLimitReset`。
 - 此為非公開介面，Claude Code 改版後可能失效；失效時會記錄錯誤、不會重複亂送。

@@ -98,3 +98,4 @@ class Decision:
     redeem: bool
     reason: str
     expires_at: datetime | None = None
+    schedule_at: datetime | None = None

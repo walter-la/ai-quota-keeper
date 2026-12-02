@@ -1,7 +1,7 @@
 # AI Quota Keeper
 
 在固定時間（預設台灣時間 **07:00 / 12:05 / 17:10 / 22:15**）各對 Codex CLI 與 Claude Code CLI 送出一次 `hi`，
-讓 5 小時額度視窗按固定節奏開始計時；並在券即將於下一個排程前到期時，自動兌換 Codex 與 Claude 的 Reset 券。
+讓 5 小時額度視窗按固定節奏開始計時。Codex 和 Claude 的 Reset 券在到期前 5 分鐘自動嘗試兌換。需要在兩班之間兌換時，會加開只處理 Reset 的 systemd 使用者排程。見 [Reset 券政策](docs/RESET_POLICY.md)。
 
 ## 需求
 - Linux / WSL2（systemd user timer）、Python 3.11+
@@ -23,12 +23,13 @@ WSL2 若會被閒置回收，可另設 Windows 排程備援，見 [docs/WINDOWS_
 ```bash
 ./ai-quota-keeper status [--json] [--cached]
 ./ai-quota-keeper health | history | credits | logs [--errors]
+./ai-quota-keeper logs --resets                                # 查看一次性排程及兌換紀錄
 ./ai-quota-keeper dry-run [--now 2026-11-30T17:10:00+08:00]   # 模擬 Reset 判斷，不兌換
 ./ai-quota-keeper test-hi                                     # 真實送出 hi，不兌換
 ./scripts/status.sh | uninstall.sh
 .venv/bin/pytest -v
 ```
-`run-scheduled` 僅供排程器呼叫，是唯一可真實兌換的入口，**請勿手動執行**。
+`run-scheduled` 和 `run-reset-once` 僅供排程器呼叫，執行時可能真實兌換 Reset 券。
 
 ## 文件
 - [架構](docs/ARCHITECTURE.md)

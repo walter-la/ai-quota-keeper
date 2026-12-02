@@ -1,12 +1,14 @@
-"""一次排程執行的流程：去重 → 兩個 CLI 觸發（互相獨立）→ Reset 券判斷/兌換 → 紀錄。"""
+"""固定排程與一次性 Reset 的執行流程。"""
 from __future__ import annotations
 
 import fcntl
 import logging
-import os
+import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
+from time import sleep
 from typing import Callable, Iterator
 
 from .config import Config
@@ -16,7 +18,9 @@ from .providers import claude as claude_p
 from .providers import codex as codex_p
 from .providers.reset_protocol import ResetProvider
 from .redemption.client import DryRunClient, RedemptionClient
+from .redemption.policy import evaluate
 from .redemption.service import RedemptionReport, run_redemption
+from .reset_timer import ResetTimer, schedule_reset
 from .runner import CommandRunner, resolve_env, subprocess_runner
 from .scheduler import current_slot, next_trigger, slot_id, system_clock
 from .state_store import StateStore
@@ -25,13 +29,11 @@ log = logging.getLogger("ai_quota_keeper")
 
 
 @contextmanager
-def global_lock(cfg: Config) -> Iterator[bool]:
-    """全域互斥（防止 Linux timer 與 Windows 喚起同時執行）。取不到鎖 → yield False。"""
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    f = open(cfg.lock_path, "a+")
-    try:
+def _file_lock(path: Path, *, blocking: bool) -> Iterator[bool]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             yield False
             return
@@ -39,8 +41,15 @@ def global_lock(cfg: Config) -> Iterator[bool]:
             yield True
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
-    finally:
-        f.close()
+
+
+def global_lock(cfg: Config):
+    """固定排程互斥（防止 Linux timer 與 Windows 喚起同時執行）。"""
+    return _file_lock(cfg.lock_path, blocking=False)
+
+
+def _reset_lock(cfg: Config):
+    return _file_lock(cfg.data_dir / "reset.lock", blocking=True)
 
 
 @dataclass
@@ -59,7 +68,6 @@ class Deps:
         return self.codex_provider or codex_p.CodexResetProvider(self.env, self.cfg.workdir_codex)
 
     def claude_prov(self) -> ResetProvider:
-        from pathlib import Path
         return self.claude_provider or claude_p.ClaudeResetProvider(Path(self.env["HOME"]), version=claude_p.detect_version(self.env))
 
 
@@ -134,9 +142,10 @@ def run_scheduled(d: Deps, mode: str = "production", allow_live: bool = False) -
             write_jsonl(cfg.logs_dir, rec)
             return rec
         try:
+            with _reset_lock(cfg):
+                rec["credits"] = _credits_phase(d, sid, nxt, mode, allow_live)
             results = _trigger_clis(d, sid, "scheduled")
             rec["cli"] = {r.cli: _cli_rec(r, cfg) for r in results}
-            rec["credits"] = _credits_phase(d, sid, nxt, mode, allow_live)
             ok = all(r.status == CliStatus.SUCCESS for r in results)
             rec["result"] = "success" if ok else "partial_failure"
             rec["errors"] = [f"{r.cli}: {r.error}" for r in results if r.error]
@@ -155,64 +164,170 @@ def _cli_rec(r: CliResult, cfg: Config) -> dict:
             "duration_s": round(r.duration_s, 2), "error": r.error}
 
 
-def _credits_phase(d: Deps, sid: str, nxt: datetime, mode: str, allow_live: bool) -> dict:
-    cfg, out = d.cfg, {}
-    # ---- Codex ----
-    try:
+def _redemption_client(d: Deps, provider: str, prov: ResetProvider, live: bool) -> RedemptionClient:
+    if provider == "codex":
         if d.codex_client is not None:
-            client: RedemptionClient = d.codex_client
-        elif mode == "production" and allow_live and cfg.redemption_enabled:
+            return d.codex_client
+        if live:
             from .appserver import codex_transport_factory
             from .redemption.client import LiveRedemptionClient
             from .runner import find_executable, with_node_path
             exe = find_executable("codex", d.env) or "codex"
-            client = LiveRedemptionClient(
-                codex_transport_factory(exe, with_node_path(d.env, exe), str(cfg.workdir_codex)),
-                mode="production", allow_live=True)
-        else:
-            client = DryRunClient()
-        prov = d.codex_prov()
-        snap0 = prov.fetch_credits()
-        rep = run_redemption("codex", lambda: prov.fetch_credits(), client, d.store, d.clock, sid,
-                             nxt, account_ok=_account_ok(d.store, snap0))
-        out["codex"] = _report_rec(rep, cfg, sid)
-        _save_snap(d.store, rep.snapshot)
-    except Exception as e:  # noqa: BLE001
-        out["codex"] = {"error": f"{type(e).__name__}: {e}"}
-        log.error("Codex 券階段例外: %s", e)
-    # ---- Claude：與 Codex 相同流程；兌換使用 Claude Code CLI 自己的呼叫 ----
-    try:
-        prov = d.claude_prov()
+            transport = codex_transport_factory(exe, with_node_path(d.env, exe), str(d.cfg.workdir_codex))
+            return LiveRedemptionClient(transport, mode="production", allow_live=True)
+    else:
         if d.claude_client is not None:
-            client = d.claude_client
-        elif mode == "production" and allow_live and cfg.redemption_enabled:
+            return d.claude_client
+        if live:
             from .redemption.client import ClaudeRedemptionClient
-            client = ClaudeRedemptionClient(prov, mode="production", allow_live=True,
-                                            version=claude_p.detect_version(d.env))
+            return ClaudeRedemptionClient(prov, mode="production", allow_live=True,
+                                          version=claude_p.detect_version(d.env))
+    return DryRunClient()
+
+
+def _plan_resets(d: Deps, provider: str, snap: CreditsSnapshot, nxt: datetime) -> dict[ResetTimer, list[str]]:
+    plans: dict[ResetTimer, list[str]] = {}
+    for decision in evaluate(snap, d.clock(), nxt):
+        if (decision.schedule_at is not None and decision.expires_at is not None
+                and not d.store.credit_done(provider, decision.credit_id)):
+            timer = ResetTimer(provider, decision.expires_at, nxt)
+            plans.setdefault(timer, []).append(decision.credit_id)
+    return plans
+
+
+def _register_reset(d: Deps, timer: ResetTimer, credit_ids: list[str], slot: str) -> None:
+    cfg = d.cfg
+    rec = {
+        "event": "reset_timer", "slot": slot, "provider": timer.provider,
+        "unit": timer.unit_name(cfg.root), "credits": [credit_id[-6:] for credit_id in credit_ids],
+        "expires_at": timer.expires_at.astimezone(cfg.tz).isoformat(),
+        "scheduled_at": timer.scheduled_at.astimezone(cfg.tz).isoformat(), "next_trigger": _fmt(timer.next_trigger, cfg),
+    }
+    try:
+        now = d.clock()
+        if now >= timer.expires_at:
+            rec.update(result="skipped", reason="建立一次性排程前券已到期")
         else:
-            client = DryRunClient()
-        snap0 = prov.fetch_credits()
-        rep = run_redemption("claude", lambda: prov.fetch_credits(), client, d.store, d.clock, sid,
-                             nxt, account_ok=_account_ok(d.store, snap0))
-        out["claude"] = _report_rec(rep, cfg, sid)
-        _save_snap(d.store, rep.snapshot)
-    except Exception as e:  # noqa: BLE001
-        out["claude"] = {"error": f"{type(e).__name__}: {e}"}
-        log.error("Claude 券階段例外: %s", e)
+            schedule_reset(timer, cfg.root, now, d.env)
+            rec["result"] = "scheduled"
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        rec.update(result="failed", reason=str(exc))
+    write_jsonl(cfg.logs_dir, rec)
+    logger = log.warning if rec["result"] != "scheduled" else log.info
+    logger("[%s] Reset 排程 %s %s → %s %s", timer.provider, rec["unit"], rec["scheduled_at"],
+           rec["result"], rec.get("reason", ""))
+
+
+def _credits_phase(d: Deps, sid: str, nxt: datetime, mode: str, allow_live: bool) -> dict:
+    cfg, out = d.cfg, {}
+    live = mode == "production" and allow_live and cfg.redemption_enabled
+    for provider, make_provider in (("codex", d.codex_prov), ("claude", d.claude_prov)):
+        try:
+            prov = make_provider()
+            snap = prov.fetch_credits()
+            account_ok = _account_ok(d.store, snap)
+            plans = _plan_resets(d, provider, snap, nxt) if live and account_ok else {}
+            client = _redemption_client(d, provider, prov, live)
+            try:
+                rep = run_redemption(provider, prov.fetch_credits, client, d.store, d.clock, sid, nxt,
+                                     account_ok=account_ok, initial_snapshot=snap)
+                out[provider] = _report_rec(rep, cfg)
+                _save_snap(d.store, rep.snapshot)
+            finally:
+                for timer, credit_ids in plans.items():
+                    remaining = [credit_id for credit_id in credit_ids if not d.store.credit_done(provider, credit_id)]
+                    if remaining:
+                        _register_reset(d, timer, remaining, sid)
+        except Exception as exc:  # noqa: BLE001
+            out[provider] = {"error": f"{type(exc).__name__}: {exc}"}
+            log.error("[%s] 券階段例外: %s", provider, exc)
     return out
+
+
+def run_reset_once(d: Deps, timer: ResetTimer) -> dict:
+    cfg = d.cfg
+    unit = timer.unit_name(cfg.root)
+    now = d.clock()
+    rec = {
+        "event": "reset_once", "unit": unit, "provider": timer.provider,
+        "started_at": now.astimezone(cfg.tz).isoformat(),
+        "scheduled_at": timer.scheduled_at.astimezone(cfg.tz).isoformat(),
+        "expires_at": timer.expires_at.astimezone(cfg.tz).isoformat(),
+        "next_trigger": _fmt(timer.next_trigger, cfg),
+    }
+    write_jsonl(cfg.logs_dir, {**rec, "result": "started"})
+    try:
+        if not cfg.redemption_enabled:
+            rec.update(result="skipped", reason="自動兌換已停用")
+        elif timer.expires_at > timer.next_trigger:
+            rec.update(result="skipped", reason="券到期時間超過原定的下一班固定排程")
+        else:
+            wait_seconds = (timer.scheduled_at - now).total_seconds()
+            if 0 < wait_seconds <= 60:
+                rec["waited_seconds"] = wait_seconds
+                sleep(wait_seconds)
+            with _reset_lock(cfg):
+                _redeem_scheduled_reset(d, timer, unit, rec)
+    except Exception as exc:  # noqa: BLE001
+        rec.update(result="failed", reason=f"{type(exc).__name__}: {exc}")
+    rec["finished_at"] = d.clock().astimezone(cfg.tz).isoformat()
+    write_jsonl(cfg.logs_dir, rec)
+    logger = log.warning if rec["result"] == "failed" else log.info
+    logger("[%s] 一次性 Reset %s → %s %s", timer.provider, unit, rec["result"], rec.get("reason", ""))
+    return rec
+
+
+def _redeem_scheduled_reset(d: Deps, timer: ResetTimer, unit: str, rec: dict) -> None:
+    now = d.clock()
+    if now < timer.scheduled_at:
+        rec.update(result="skipped", reason="仍早於到期前 5 分鐘")
+        return
+    if now >= timer.expires_at:
+        rec.update(result="skipped", reason="券已到期")
+        return
+    cfg = d.cfg
+    nxt = min(timer.next_trigger, next_trigger(now, cfg.triggers, cfg.tz))
+    rec["effective_next_trigger"] = _fmt(nxt, cfg)
+    if timer.expires_at > nxt:
+        rec.update(result="skipped", reason="券到期時間超過目前的下一班固定排程")
+        return
+    if not d.store.claim_slot(unit, "reset-once", now):
+        rec.update(result="skipped", reason="此一次性排程已執行過")
+        return
+    provider = timer.provider
+    try:
+        prov = d.codex_prov() if provider == "codex" else d.claude_prov()
+        snap = prov.fetch_credits()
+        client = _redemption_client(d, provider, prov, live=True)
+        rep = run_redemption(provider, prov.fetch_credits, client, d.store, d.clock, unit, nxt,
+                             account_ok=_account_ok(d.store, snap), initial_snapshot=snap,
+                             target_expiry=timer.expires_at)
+        rec["credits"] = _report_rec(rep, cfg)
+        if not snap.ok:
+            rec.update(result="failed", reason=rep.note)
+        elif rep.attempts:
+            rec["result"] = "attempted"
+        else:
+            rec.update(result="skipped", reason=rep.note)
+        _save_snap(d.store, rep.snapshot)
+    except BaseException:
+        d.store.finish_slot(unit, "reset-once", "crashed")
+        raise
+    d.store.finish_slot(unit, "reset-once", rec["result"])
 
 
 def _save_snap(store: StateStore, s: CreditsSnapshot) -> None:
     store.save_snapshot(s.provider, s.ok, s.available_count, s.nearest_expiry(), s.error)
 
 
-def _report_rec(rep: RedemptionReport, cfg: Config, sid: str) -> dict:
+def _report_rec(rep: RedemptionReport, cfg: Config) -> dict:
     s = rep.snapshot
     return {"ok": s.ok, "error": s.error, "available_count": s.available_count,
             "nearest_expiry": _fmt(s.nearest_expiry(), cfg),
             "needs_redeem_now": any(x.redeem for x in rep.decisions),
             "decisions": [{"credit": x.credit_id[-6:], "redeem": x.redeem, "reason": x.reason,
-                           "expires_at": _fmt(x.expires_at, cfg)} for x in rep.decisions],
+                           "expires_at": _fmt(x.expires_at, cfg), "schedule_at": _fmt(x.schedule_at, cfg)}
+                          for x in rep.decisions],
             "attempts": [{**a, "expires_at": _fmt(a["expires_at"], cfg)} for a in rep.attempts],
             "note": rep.note}
 

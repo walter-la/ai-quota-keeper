@@ -1,16 +1,21 @@
 """Reset 券兌換決策（純函式）。
 
-規則：僅當 now < expires_at <= next_trigger 才兌換（到期時間剛好等於下一排程 → 現在兌換）。
+規則：下一班前到期的券，在到期前 5 分鐘內兌換，較早則安排一次性排程。
 資料不完整一律保守不兌換。
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from ..models import CreditsSnapshot, Decision, ResetCredit
 
 EXPECTED_RESET_TYPES = {"codex": {"codexRateLimits"}, "claude": {"claudeLimitReset"}}
+RESET_WINDOW = timedelta(minutes=5)
+
+
+def reset_time(expires_at: datetime) -> datetime:
+    return expires_at.astimezone(timezone.utc) - RESET_WINDOW
 
 
 def decide_one(c: ResetCredit, now: datetime, next_trigger: datetime) -> Decision:
@@ -30,12 +35,16 @@ def decide_one(c: ResetCredit, now: datetime, next_trigger: datetime) -> Decisio
         return d(False, "無到期時間，保守不自動兌換")
     if c.expires_at <= now:
         return d(False, "券已過期")
-    if c.expires_at <= next_trigger:
-        return d(True, "將在下一個排程時間前到期（含剛好等於），此為最後兌換機會")
-    return d(False, "到期時間晚於下一個排程時間，保留給之後的排程點")
+    if c.expires_at > next_trigger:
+        return d(False, "到期時間晚於下一個排程時間，保留給之後的排程點")
+    scheduled = reset_time(c.expires_at)
+    if now >= scheduled:
+        return d(True, "將在下一個排程時間前到期（含剛好等於），且剩餘時間不超過 5 分鐘")
+    return Decision(c.id, c.provider, False, "安排在到期前 5 分鐘兌換", c.expires_at, scheduled)
 
 
-def evaluate(snap: CreditsSnapshot, now: datetime, next_trigger: datetime) -> list[Decision]:
+def evaluate(snap: CreditsSnapshot, now: datetime, next_trigger: datetime, *,
+             target_expiry: datetime | None = None) -> list[Decision]:
     """依 expires_at 由早到晚（同時到期以 id 排序保持穩定）評估每張券。"""
     if not snap.ok:
         return []
@@ -46,7 +55,8 @@ def evaluate(snap: CreditsSnapshot, now: datetime, next_trigger: datetime) -> li
         return []
     far = datetime.max.replace(tzinfo=now.tzinfo)
     ordered = sorted(snap.credits, key=lambda c: (c.expires_at or far, c.id))
-    return [decide_one(c, now, next_trigger) for c in ordered]
+    return [decide_one(c, now, next_trigger) for c in ordered
+            if target_expiry is None or c.expires_at == target_expiry]
 
 
 def next_redemption_point(snap: CreditsSnapshot, now: datetime,

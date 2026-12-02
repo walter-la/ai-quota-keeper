@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from ai_quota_keeper import appserver
+from ai_quota_keeper import appserver, orchestrator
 from ai_quota_keeper.config import Config
 from ai_quota_keeper.models import CreditsSnapshot, ResetCredit
 from ai_quota_keeper.orchestrator import Deps
@@ -25,8 +25,9 @@ def _forbid_live(monkeypatch):
     monkeypatch.setenv("AI_QUOTA_KEEPER_FORBID_CONSUME", "1")
 
     def boom(*a, **k):
-        raise AssertionError("測試中不得啟動真實 codex app-server")
+        raise AssertionError("測試中不得啟動真實 app-server 或 systemd 排程")
     monkeypatch.setattr(appserver.StdioTransport, "__init__", boom)
+    monkeypatch.setattr(orchestrator, "schedule_reset", boom)
 
 
 @pytest.fixture

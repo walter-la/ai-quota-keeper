@@ -1,6 +1,7 @@
 """日誌：application.log / error.log（輪替）+ trigger.jsonl（結構化）。含 token 遮罩。"""
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import re
@@ -55,13 +56,15 @@ def write_jsonl(logs_dir: Path, record: dict, max_bytes: int = 5_000_000, keep: 
     """附加一行 JSON；超過大小就輪替。內容一律遮罩。"""
     logs_dir.mkdir(parents=True, exist_ok=True)
     path = logs_dir / "trigger.jsonl"
-    if path.exists() and path.stat().st_size > max_bytes:
-        for i in range(keep - 1, 0, -1):
-            src = path.with_suffix(f".jsonl.{i}")
-            if src.exists():
-                src.replace(path.with_suffix(f".jsonl.{i + 1}"))
-        path.replace(path.with_suffix(".jsonl.1"))
     line = redact(json.dumps(record, ensure_ascii=False, default=str))
-    with path.open("a", encoding="utf-8") as f:
-        f.write(line + "\n")
-    path.chmod(0o600)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists() and path.stat().st_size > max_bytes:
+            for i in range(keep - 1, 0, -1):
+                src = path.with_suffix(f".jsonl.{i}")
+                if src.exists():
+                    src.replace(path.with_suffix(f".jsonl.{i + 1}"))
+            path.replace(path.with_suffix(".jsonl.1"))
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+        path.chmod(0o600)

@@ -15,24 +15,35 @@ def dec(credits, now=NOW1205, nxt=NEXT1710, **kw):
     return evaluate(snap(credits, **kw), now, nxt)
 
 
-def test_expires_before_next_redeem():
-    assert dec([credit(exp=tpe(2026, 11, 17, 17, 0))])[0].redeem
+def test_expires_within_five_minutes_redeem():
+    result = dec([credit(exp=tpe(2026, 11, 17, 12, 10))])[0]
+    assert result.redeem and result.schedule_at is None
+
+
+def test_expires_just_outside_five_minutes_schedule():
+    expires = tpe(2026, 11, 17, 12, 10) + timedelta(microseconds=1)
+    result = dec([credit(exp=expires)])[0]
+    assert not result.redeem
+    assert result.schedule_at == NOW1205 + timedelta(microseconds=1)
 
 
 def test_expires_after_next_not_redeem():
-    assert not dec([credit(exp=tpe(2026, 11, 17, 19, 0))])[0].redeem
+    result = dec([credit(exp=NEXT1710 + timedelta(microseconds=1))])[0]
+    assert not result.redeem and result.schedule_at is None
 
 
-def test_expires_exactly_at_next_redeem():
-    assert dec([credit(exp=NEXT1710)])[0].redeem
+def test_expires_exactly_at_next_schedule():
+    result = dec([credit(exp=NEXT1710)])[0]
+    assert not result.redeem
+    assert result.schedule_at == tpe(2026, 11, 17, 17, 5)
 
 
 def test_2215_to_tomorrow_0700_cases():
     now, nxt = tpe(2026, 11, 17, 22, 15), tpe(2026, 11, 18, 7, 0)
-    assert dec([credit(exp=tpe(2026, 11, 18, 1, 0))], now, nxt)[0].redeem
-    assert not dec([credit(exp=tpe(2026, 11, 18, 9, 0))], now, nxt)[0].redeem
+    assert dec([credit(exp=tpe(2026, 11, 18, 1, 0))], now, nxt)[0].schedule_at == tpe(2026, 11, 18, 0, 55)
+    assert dec([credit(exp=tpe(2026, 11, 18, 9, 0))], now, nxt)[0].schedule_at is None
     now2, nxt2 = tpe(2026, 11, 18, 7, 0), tpe(2026, 11, 18, 12, 5)
-    assert dec([credit(exp=tpe(2026, 11, 18, 9, 0))], now2, nxt2)[0].redeem
+    assert dec([credit(exp=tpe(2026, 11, 18, 9, 0))], now2, nxt2)[0].schedule_at == tpe(2026, 11, 18, 8, 55)
 
 
 def test_expired_not_redeem():
@@ -60,8 +71,8 @@ def test_no_credits():
 
 
 def test_multiple_earliest_first():
-    ds = dec([credit("b", exp=tpe(2026, 11, 17, 17, 5)), credit("a", exp=tpe(2026, 11, 17, 14, 0)),
-              credit("z", exp=tpe(2026, 11, 20, 14, 0))])
+    ds = dec([credit("b", exp=tpe(2026, 11, 17, 12, 10)), credit("a", exp=tpe(2026, 11, 17, 12, 9)),
+              credit("z", exp=tpe(2026, 11, 17, 12, 11))])
     assert [d.credit_id for d in ds] == ["a", "b", "z"]
     assert [d.redeem for d in ds] == [True, True, False]
 

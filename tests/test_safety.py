@@ -11,7 +11,7 @@ from ai_quota_keeper.redemption.mock import MockRedemptionClient
 from ai_quota_keeper.orchestrator import run_scheduled
 from conftest import FakeProvider, credit, snap, tpe
 
-DUE = tpe(2026, 11, 17, 17, 0)
+DUE = tpe(2026, 11, 17, 12, 10)
 
 
 @pytest.fixture

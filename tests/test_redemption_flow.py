@@ -11,8 +11,8 @@ from ai_quota_keeper.redemption.mock import MockRedemptionClient
 from ai_quota_keeper.redemption.service import run_redemption
 from conftest import Clock, FakeProvider, credit, snap, tpe
 
-NOW = tpe(2026, 11, 17, 12, 30)
-NXT = tpe(2026, 11, 17, 18, 0)
+NOW = tpe(2026, 11, 17, 16, 56)
+NXT = tpe(2026, 11, 17, 17, 10)
 EXP = tpe(2026, 11, 17, 17, 0)
 
 
@@ -26,7 +26,7 @@ def test_full_mock_flow_redeems_earliest_only_once_then_stops(store):
 
     def s(n):
         calls["n"] = n
-        return snap([credit("b", exp=tpe(2026, 11, 17, 17, 30)), credit("a", exp=EXP)],
+        return snap([credit("b", exp=tpe(2026, 11, 17, 17, 1)), credit("a", exp=EXP)],
                     windows=[UsageWindow("primary", 50.0, 300, None)] if n == 1 else w)
     m = MockRedemptionClient()
     rep = go(store, FakeProvider(s), m)
