@@ -61,7 +61,7 @@ def cmd_history(a, d: Deps) -> int:
 def cmd_credits(a, d: Deps) -> int:
     now = d.clock()
     out = {}
-    for name, prov in (("codex", d.codex_prov), ("claude", d.claude_prov)):
+    for name, prov in d.credit_providers():
         out[name] = credits_info(prov().fetch_credits(), d, now)
     if a.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -86,7 +86,7 @@ def cmd_dry_run(a, d: Deps) -> int:
     slot = previous_trigger(now, cfg.triggers, cfg.tz)
     nxt = next_trigger(now, cfg.triggers, cfg.tz)
     print(f"[DRY-RUN] now={now.astimezone(cfg.tz):%F %T} 目前時段={slot:%F %H:%M} 下一排程={nxt:%F %H:%M}")
-    for name, prov in (("codex", d.codex_prov), ("claude", d.claude_prov)):
+    for name, prov in d.credit_providers():
         snap = prov().fetch_credits()
         if not snap.ok:
             print(f"  {name}: 無法讀取（{snap.error}）")
@@ -151,7 +151,11 @@ def cmd_logs(a, d: Deps) -> int:
 
 def cmd_run_scheduled(a, d: Deps) -> int:
     rec = run_scheduled(d, mode="production", allow_live=True)
-    print(json.dumps({k: rec.get(k) for k in ("slot", "result", "reason")}, ensure_ascii=False))
+    if "slot" in rec:
+        summary = {k: rec.get(k) for k in ("slot", "result", "reason")}
+        if "cli" in rec:
+            summary["providers"] = [result["provider_name"] for result in rec["cli"].values()]
+        print(json.dumps(summary, ensure_ascii=False))
     return 0 if rec["result"] in ("success", "skipped", "missed") else 1
 
 
@@ -164,11 +168,16 @@ def _aware_datetime(value: str) -> datetime:
 
 def cmd_run_reset_once(a, d: Deps) -> int:
     rec = run_reset_once(d, ResetTimer(a.provider, a.expires_at, a.next_trigger))
-    print(json.dumps({k: rec.get(k) for k in ("unit", "result", "reason")}, ensure_ascii=False))
+    if "unit" in rec:
+        print(json.dumps({k: rec.get(k) for k in ("unit", "provider_name", "result", "reason")},
+                         ensure_ascii=False))
     return int(rec["result"] == "failed")
 
 
 def cmd_repin(a, d: Deps) -> int:
+    if not d.cfg.codex.enabled:
+        print("Codex 已停用")
+        return 1
     snap = d.codex_prov().fetch_credits()
     if not snap.ok or not snap.account_id_hash:
         print("無法取得帳號識別")
@@ -189,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("credits", help="只讀取券資訊"); c.add_argument("--json", action="store_true")
     dr = sub.add_parser("dry-run", help="模擬 Reset 判斷（不兌換）")
     dr.add_argument("--now", help="模擬時間 ISO8601，例如 2026-11-17T12:05:00+08:00")
-    sub.add_parser("test-hi", help="真實呼叫兩個 CLI 的 hi（不兌換）")
+    sub.add_parser("test-hi", help="向已啟用的 CLI 送出 hi（不兌換）")
     lg = sub.add_parser("logs", help="查看最近日誌"); lg.add_argument("--lines", type=int, default=30)
     log_mode = lg.add_mutually_exclusive_group()
     log_mode.add_argument("--errors", action="store_true")

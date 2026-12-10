@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import timedelta
 from pathlib import Path
@@ -5,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from ai_quota_keeper import orchestrator, runner as R
+from ai_quota_keeper.config import load_config
 from ai_quota_keeper.models import CliStatus
 from ai_quota_keeper.orchestrator import global_lock, run_scheduled, run_test_hi
 from ai_quota_keeper.providers import claude as claude_p, codex as codex_p
@@ -246,6 +248,48 @@ def test_record_contains_required_fields(make_deps, cfg):
     for k in ("model", "effort", "started_at", "finished_at", "duration_s", "exit_code"):
         assert k in c
     assert (cfg.logs_dir / "trigger.jsonl").exists()
+
+
+@pytest.mark.parametrize("enabled", ["codex", "claude"])
+def test_only_enabled_provider_triggers_and_redeems(make_deps, cfg, enabled, caplog):
+    disabled = "codex" if enabled == "claude" else "claude"
+    (cfg.root / "config.toml").write_text(f"[{disabled}]\nenabled = false\n")
+    exp = T + timedelta(minutes=2)
+    codex = FakeProvider(snap([credit("codex-coupon", exp=exp)]))
+    claude = FakeProvider(snap([credit("claude-coupon", exp=exp, rtype="claudeLimitReset",
+                                      provider="claude")], provider="claude"))
+    deps = make_deps(T, codex=codex, claude=claude, client=MockRedemptionClient())
+    deps.claude_client = MockRedemptionClient()
+    deps.cfg = load_config(cfg.root)
+    assert deps.cfg.enabled_providers == (enabled,)
+
+    with caplog.at_level(logging.INFO, logger="ai_quota_keeper"):
+        assert run_scheduled(deps, allow_live=True)["result"] == "success"
+    events = (cfg.logs_dir / "trigger.jsonl").read_text().splitlines()
+    assert len(events) == 1
+    record = json.loads(events[0])
+    for phase in ("cli", "credits"):
+        assert list(record[phase]) == [enabled]
+        assert record[phase][enabled]["provider_name"] == enabled.capitalize()
+    assert f"[{enabled.capitalize()}] {CliStatus.SUCCESS.value}" in caplog.text
+    assert f"[{enabled.capitalize()}] 兌換嘗試" in caplog.text
+    assert f"[{disabled.capitalize()}]" not in caplog.text
+    assert [row["cli"] for row in deps.store.recent_runs()] == [enabled]
+    assert [row["provider"] for row in deps.store.redemptions()] == [enabled]
+    assert deps.store.get_snapshot(disabled) is None
+    assert getattr(deps, f"{disabled}_provider").n == 0
+    assert [result.cli for result in run_test_hi(deps)] == [enabled]
+
+
+def test_no_enabled_providers_leave_no_scheduled_records(make_deps, cfg):
+    (cfg.root / "config.toml").write_text("[codex]\nenabled = false\n[claude]\nenabled = false\n")
+    deps = make_deps(T)
+    deps.cfg = load_config(cfg.root)
+    assert run_scheduled(deps, allow_live=True)["result"] == "skipped"
+    assert not deps.runner.calls
+    assert not deps.store.recent_runs()
+    assert not cfg.logs_dir.exists()
+    assert not cfg.lock_path.exists()
 
 
 def test_credit_query_failure_does_not_break_hi(make_deps):

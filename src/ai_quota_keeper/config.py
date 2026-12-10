@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,6 +15,7 @@ class CliSpec:
     model: str
     effort: str
     prompt: str = "hi"
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,10 @@ class Config:
     workdir_codex: Path = field(default=PROJECT_ROOT / "data" / "workdir-codex")
     workdir_claude: Path = field(default=PROJECT_ROOT / "data" / "workdir-claude")
     timer_unit: str = "ai-quota-keeper.timer"
+
+    @property
+    def enabled_providers(self) -> tuple[str, ...]:
+        return tuple(name for name in ("codex", "claude") if getattr(self, name).enabled)
 
     @property
     def tz(self) -> ZoneInfo:
@@ -73,10 +78,11 @@ def load_config(root: Path | None = None, path: Path | None = None) -> Config:
         kw["triggers"] = tuple(sorted(_parse_time(t) for t in raw["triggers"]))
     for name in ("codex", "claude"):
         if name in raw:
-            d = getattr(base, name)
-            kw[name] = CliSpec(raw[name].get("model", d.model), raw[name].get("effort", d.effort),
-                               raw[name].get("prompt", d.prompt))
+            options = {key: raw[name][key] for key in ("model", "effort", "prompt", "enabled")
+                       if key in raw[name]}
+            if "enabled" in options and not isinstance(options["enabled"], bool):
+                raise ValueError(f"[{name}].enabled 必須是 true 或 false")
+            kw[name] = replace(getattr(base, name), **options)
     if "redemption" in raw:
         kw["redemption_enabled"] = bool(raw["redemption"].get("enabled", True))
-    from dataclasses import replace
     return replace(base, **kw)

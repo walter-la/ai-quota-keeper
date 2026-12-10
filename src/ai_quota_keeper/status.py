@@ -77,7 +77,7 @@ def collect_status(d: Deps, live: bool = True) -> dict:
     for name, spec, prov in (("codex", cfg.codex, d.codex_prov), ("claude", cfg.claude, d.claude_prov)):
         last = d.store.last_run(name)
         last_sched = d.store.last_run(name, "scheduled")
-        info: dict = {"model": spec.model, "effort": spec.effort,
+        info: dict = {"enabled": spec.enabled, "model": spec.model, "effort": spec.effort,
                       "last_run": ({"time": _fmt(datetime.fromisoformat(last["started_at"]), cfg),
                                     "result": last["status"], "source": last["source"],
                                     "slot": last["slot"], "exit_code": last["exit_code"]}
@@ -85,6 +85,9 @@ def collect_status(d: Deps, live: bool = True) -> dict:
                       "last_scheduled": ({"time": _fmt(datetime.fromisoformat(
                           last_sched["started_at"]), cfg), "result": last_sched["status"]}
                           if last_sched else None)}
+        if not spec.enabled:
+            out[name] = info
+            continue
         if live:
             info["credits"] = credits_info(prov().fetch_credits(), d, now)
         else:
@@ -94,7 +97,8 @@ def collect_status(d: Deps, live: bool = True) -> dict:
                                 "from_cache": s["taken_at"]} if s else {"ok": False,
                                                                         "error": "尚無快照"})
         out[name] = info
-    out["claude"]["credits"]["redemption_support"] = "supported"
+    if cfg.claude.enabled:
+        out["claude"]["credits"]["redemption_support"] = "supported"
     return out
 
 
@@ -105,8 +109,12 @@ def render_status(s: dict) -> str:
          f"Fixed Triggers (Taipei): {', '.join(s['triggers'])}",
          f"Next Trigger (CLI hi): {s['next_trigger']}   [systemd 回報: {s['scheduler']['systemd_next']}]", ""]
     for name in ("codex", "claude"):
-        i, c = s[name], s[name]["credits"]
-        L.append(f"{name.capitalize()}:")
+        i = s[name]
+        L.append(f"{name.capitalize()}: {'已啟用' if i['enabled'] else '已停用'}")
+        if not i["enabled"]:
+            L.append("")
+            continue
+        c = i["credits"]
         L.append(f"  Model: {i['model']}")
         L.append(f"  Effort: {i['effort']}")
         lr = i["last_run"]
@@ -140,6 +148,8 @@ def health_checks(d: Deps) -> list[tuple[str, bool, str]]:
     v = sys.version_info
     res.append(("Python >= 3.11", v >= (3, 11), f"{v.major}.{v.minor}.{v.micro}"))
     for name, args in (("codex", ["login", "status"]), ("claude", ["auth", "status"])):
+        if name not in cfg.enabled_providers:
+            continue
         exe = find_executable(name, env)
         if not exe:
             res.append((f"{name} 指令", False, "找不到"))
@@ -164,13 +174,15 @@ def health_checks(d: Deps) -> list[tuple[str, bool, str]]:
     except OSError:
         ok = False
     res.append(("data/logs 可寫入", ok, str(cfg.data_dir)))
-    cred = Path(env["HOME"]) / ".claude/.credentials.json"
-    scope_ok = False
-    try:
-        scope_ok = "user:profile" in (json.loads(cred.read_text())["claudeAiOauth"].get("scopes") or [])
-    except (OSError, KeyError, json.JSONDecodeError):
-        pass
-    res.append(("Claude 券查詢憑證(user:profile)", scope_ok, "具備" if scope_ok else "缺少，券查詢不可用"))
-    c = d.codex_prov().fetch_credits()
-    res.append(("Codex App Server 查券", c.ok, c.error or f"券 {c.available_count}"))
+    if cfg.claude.enabled:
+        cred = Path(env["HOME"]) / ".claude/.credentials.json"
+        scope_ok = False
+        try:
+            scope_ok = "user:profile" in (json.loads(cred.read_text())["claudeAiOauth"].get("scopes") or [])
+        except (OSError, KeyError, json.JSONDecodeError):
+            pass
+        res.append(("Claude 券查詢憑證(user:profile)", scope_ok, "具備" if scope_ok else "缺少，券查詢不可用"))
+    if cfg.codex.enabled:
+        c = d.codex_prov().fetch_credits()
+        res.append(("Codex App Server 查券", c.ok, c.error or f"券 {c.available_count}"))
     return res

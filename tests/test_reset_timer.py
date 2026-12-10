@@ -42,6 +42,7 @@ def test_fixed_slot_redeems_imminent_and_records_each_timer(make_deps, monkeypat
     assert cli.main(["logs", "--resets"], deps) == 0
     entries = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [entry["event"] for entry in entries] == ["reset_timer", "reset_timer", "scheduled_run"]
+    assert [entry["provider_name"] for entry in entries[:2]] == ["Codex", "Codex"]
     assert entries[0]["result"] == "scheduled" and len(entries[0]["credits"]) == 2
     assert entries[0]["scheduled_at"] == (EXPIRES - timedelta(minutes=5)).isoformat()
     assert entries[1]["result"] == "failed" and entries[1]["reason"] == "test timer failure"
@@ -89,6 +90,7 @@ def test_once_checks_fresh_snapshot_and_preserves_other_expiries(make_deps, caps
     assert cli.main(["logs", "--resets"], deps) == 0
     entries = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [entry["result"] for entry in entries] == ["started", "skipped"]
+    assert [entry["provider_name"] for entry in entries] == ["Codex", "Codex"]
 
 
 def test_once_respects_changed_fixed_schedule(make_deps):
@@ -98,6 +100,18 @@ def test_once_respects_changed_fixed_schedule(make_deps):
     rec = orchestrator.run_reset_once(deps, TIMER)
     assert rec["result"] == "skipped" and "目前的下一班" in rec["reason"]
     assert provider.n == 0
+
+
+def test_preexisting_timer_for_disabled_provider_exits_without_records(make_deps, cfg, capsys):
+    provider = FakeProvider(snap([credit("target", exp=EXPIRES)]))
+    client = MockRedemptionClient()
+    deps = make_deps(TIMER.scheduled_at, codex=provider, client=client)
+    deps.cfg = replace(deps.cfg, codex=replace(deps.cfg.codex, enabled=False))
+    assert cli.main(["run-reset-once", "codex", EXPIRES.isoformat(), NEXT.isoformat()], deps) == 0
+    assert provider.n == 0 and not client.calls
+    assert not deps.store.redemptions()
+    assert not cfg.logs_dir.exists()
+    assert not capsys.readouterr().out
 
 
 def test_systemd_command_keeps_precision_and_uses_reset_only(tmp_path, monkeypatch):

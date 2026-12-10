@@ -63,7 +63,7 @@ def run_redemption(provider: str, fetch: Callable[[], CreditsSnapshot], client: 
             store.finish_redemption(rid, "pending", outcome.value)
         rep.attempts.append({"credit_id": target.credit_id, "outcome": outcome.value,
                              "key_reused": reused, "expires_at": target.expires_at})
-        log.info("[%s] 兌換嘗試 outcome=%s credit=%s", provider, outcome.value, target.credit_id[-6:])
+        log.info("[%s] 兌換嘗試 outcome=%s credit=%s", provider.capitalize(), outcome.value, target.credit_id[-6:])
         if outcome != RedeemOutcome.RESET:
             break                      # 其他結果不連續消耗下一張
         snap = fetch()                 # 成功後重新查詢最新狀態

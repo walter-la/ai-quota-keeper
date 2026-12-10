@@ -70,9 +70,14 @@ class Deps:
     def claude_prov(self) -> ResetProvider:
         return self.claude_provider or claude_p.ClaudeResetProvider(Path(self.env["HOME"]), version=claude_p.detect_version(self.env))
 
+    def credit_providers(self) -> Iterator[tuple[str, Callable[[], ResetProvider]]]:
+        for name, factory in (("codex", self.codex_prov), ("claude", self.claude_prov)):
+            if name in self.cfg.enabled_providers:
+                yield name, factory
+
 
 def _trigger_clis(d: Deps, slot: str | None, source: str) -> list[CliResult]:
-    """兩個 CLI 各自獨立；任何例外都不影響另一個。"""
+    """各啟用的 CLI 獨立執行。"""
     cfg, out = d.cfg, []
     jobs = [("codex", lambda: codex_p.run_hi(cfg.codex, cwd=cfg.workdir_codex,
                                              timeout=cfg.cli_timeout_seconds, env=d.env,
@@ -81,6 +86,8 @@ def _trigger_clis(d: Deps, slot: str | None, source: str) -> list[CliResult]:
                                                timeout=cfg.cli_timeout_seconds, env=d.env,
                                                runner=d.runner, now=d.clock), cfg.claude)]
     for name, job, spec in jobs:
+        if not spec.enabled:
+            continue
         try:
             r = job()
         except Exception as e:  # noqa: BLE001
@@ -90,7 +97,7 @@ def _trigger_clis(d: Deps, slot: str | None, source: str) -> list[CliResult]:
         d.store.add_run(slot, name, r.status.value, r.model, r.effective_effort or r.effort,
                         r.started_at, r.finished_at, r.exit_code, r.error, source)
         lvl = logging.INFO if r.status == CliStatus.SUCCESS else logging.ERROR
-        log.log(lvl, "[%s] %s model=%s effort=%s exit=%s %.1fs %s", name, r.status.value,
+        log.log(lvl, "[%s] %s model=%s effort=%s exit=%s %.1fs %s", name.capitalize(), r.status.value,
                 r.effective_model or r.model, r.effective_effort or r.effort, r.exit_code,
                 r.duration_s, r.error or "")
         out.append(r)
@@ -112,8 +119,10 @@ def _fmt(dt: datetime | None, cfg: Config) -> str | None:
 
 
 def run_scheduled(d: Deps, mode: str = "production", allow_live: bool = False) -> dict:
-    """systemd 呼叫的唯一入口。回傳寫入 trigger.jsonl 的 record。"""
+    """執行固定時段，並記錄已啟用模型的執行結果。"""
     cfg = d.cfg
+    if not cfg.enabled_providers:
+        return {"result": "skipped", "reason": "所有模型觸發已停用"}
     now = d.clock()
     slot_dt, in_tol = current_slot(now, cfg.triggers, cfg.tz, cfg.tolerance_seconds)
     sid = slot_id(slot_dt)
@@ -148,7 +157,7 @@ def run_scheduled(d: Deps, mode: str = "production", allow_live: bool = False) -
             rec["cli"] = {r.cli: _cli_rec(r, cfg) for r in results}
             ok = all(r.status == CliStatus.SUCCESS for r in results)
             rec["result"] = "success" if ok else "partial_failure"
-            rec["errors"] = [f"{r.cli}: {r.error}" for r in results if r.error]
+            rec["errors"] = [f"{r.cli.capitalize()}: {r.error}" for r in results if r.error]
             d.store.finish_slot(sid, "triggers", "done" if ok else "failed")
         except BaseException:
             d.store.finish_slot(sid, "triggers", "crashed")
@@ -158,7 +167,7 @@ def run_scheduled(d: Deps, mode: str = "production", allow_live: bool = False) -
 
 
 def _cli_rec(r: CliResult, cfg: Config) -> dict:
-    return {"status": r.status.value, "model": r.effective_model or r.model,
+    return {"provider_name": r.cli.capitalize(), "status": r.status.value, "model": r.effective_model or r.model,
             "effort": r.effective_effort or r.effort, "exit_code": r.exit_code,
             "started_at": _fmt(r.started_at, cfg), "finished_at": _fmt(r.finished_at, cfg),
             "duration_s": round(r.duration_s, 2), "error": r.error}
@@ -199,6 +208,7 @@ def _register_reset(d: Deps, timer: ResetTimer, credit_ids: list[str], slot: str
     cfg = d.cfg
     rec = {
         "event": "reset_timer", "slot": slot, "provider": timer.provider,
+        "provider_name": timer.provider.capitalize(),
         "unit": timer.unit_name(cfg.root), "credits": [credit_id[-6:] for credit_id in credit_ids],
         "expires_at": timer.expires_at.astimezone(cfg.tz).isoformat(),
         "scheduled_at": timer.scheduled_at.astimezone(cfg.tz).isoformat(), "next_trigger": _fmt(timer.next_trigger, cfg),
@@ -214,14 +224,14 @@ def _register_reset(d: Deps, timer: ResetTimer, credit_ids: list[str], slot: str
         rec.update(result="failed", reason=str(exc))
     write_jsonl(cfg.logs_dir, rec)
     logger = log.warning if rec["result"] != "scheduled" else log.info
-    logger("[%s] Reset 排程 %s %s → %s %s", timer.provider, rec["unit"], rec["scheduled_at"],
+    logger("[%s] Reset 排程 %s %s → %s %s", timer.provider.capitalize(), rec["unit"], rec["scheduled_at"],
            rec["result"], rec.get("reason", ""))
 
 
 def _credits_phase(d: Deps, sid: str, nxt: datetime, mode: str, allow_live: bool) -> dict:
     cfg, out = d.cfg, {}
     live = mode == "production" and allow_live and cfg.redemption_enabled
-    for provider, make_provider in (("codex", d.codex_prov), ("claude", d.claude_prov)):
+    for provider, make_provider in d.credit_providers():
         try:
             prov = make_provider()
             snap = prov.fetch_credits()
@@ -239,17 +249,20 @@ def _credits_phase(d: Deps, sid: str, nxt: datetime, mode: str, allow_live: bool
                     if remaining:
                         _register_reset(d, timer, remaining, sid)
         except Exception as exc:  # noqa: BLE001
-            out[provider] = {"error": f"{type(exc).__name__}: {exc}"}
-            log.error("[%s] 券階段例外: %s", provider, exc)
+            out[provider] = {"provider_name": provider.capitalize(), "error": f"{type(exc).__name__}: {exc}"}
+            log.error("[%s] 券階段例外: %s", provider.capitalize(), exc)
     return out
 
 
 def run_reset_once(d: Deps, timer: ResetTimer) -> dict:
     cfg = d.cfg
+    if timer.provider not in cfg.enabled_providers:
+        return {"result": "skipped", "reason": "模型觸發已停用"}
     unit = timer.unit_name(cfg.root)
     now = d.clock()
     rec = {
         "event": "reset_once", "unit": unit, "provider": timer.provider,
+        "provider_name": timer.provider.capitalize(),
         "started_at": now.astimezone(cfg.tz).isoformat(),
         "scheduled_at": timer.scheduled_at.astimezone(cfg.tz).isoformat(),
         "expires_at": timer.expires_at.astimezone(cfg.tz).isoformat(),
@@ -273,7 +286,7 @@ def run_reset_once(d: Deps, timer: ResetTimer) -> dict:
     rec["finished_at"] = d.clock().astimezone(cfg.tz).isoformat()
     write_jsonl(cfg.logs_dir, rec)
     logger = log.warning if rec["result"] == "failed" else log.info
-    logger("[%s] 一次性 Reset %s → %s %s", timer.provider, unit, rec["result"], rec.get("reason", ""))
+    logger("[%s] 一次性 Reset %s → %s %s", timer.provider.capitalize(), unit, rec["result"], rec.get("reason", ""))
     return rec
 
 
@@ -322,7 +335,8 @@ def _save_snap(store: StateStore, s: CreditsSnapshot) -> None:
 
 def _report_rec(rep: RedemptionReport, cfg: Config) -> dict:
     s = rep.snapshot
-    return {"ok": s.ok, "error": s.error, "available_count": s.available_count,
+    return {"provider_name": rep.provider.capitalize(), "ok": s.ok, "error": s.error,
+            "available_count": s.available_count,
             "nearest_expiry": _fmt(s.nearest_expiry(), cfg),
             "needs_redeem_now": any(x.redeem for x in rep.decisions),
             "decisions": [{"credit": x.credit_id[-6:], "redeem": x.redeem, "reason": x.reason,
@@ -333,5 +347,5 @@ def _report_rec(rep: RedemptionReport, cfg: Config) -> dict:
 
 
 def run_test_hi(d: Deps) -> list[CliResult]:
-    """手動 hi 測試：真實呼叫兩個 CLI；完全不接觸兌換流程。"""
+    """手動 hi 測試：呼叫已啟用的 CLI，不執行兌換。"""
     return _trigger_clis(d, None, "test-hi")

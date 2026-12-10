@@ -19,6 +19,22 @@ WSL2 若會被閒置回收，可另設 Windows 排程備援，見 [docs/WINDOWS_
 更新既有安裝時，請將本機 `config.toml` 的 `triggers` 改成 `["07:00", "12:05", "17:10", "22:15"]`，
 再執行 `./scripts/install.sh` 重新載入計時器。
 
+## 選擇啟用的模型
+
+Codex 和 Claude 預設都啟用。若要只啟用 Claude，在本機 `config.toml` 的既有區段中設定：
+
+```toml
+[codex]
+enabled = false
+
+[claude]
+enabled = true
+```
+
+模型開關同時控制 CLI 觸發、查券和自動兌換（含已建立的一次性 Reset）。
+排程啟動時讀取設定。可用 `./ai-quota-keeper status --cached` 確認啟用狀態。
+新觸發與兌換紀錄只會包含已啟用的模型，並標示 `Codex` 或 `Claude`。
+
 ## 指令
 ```bash
 ./ai-quota-keeper status [--json] [--cached]

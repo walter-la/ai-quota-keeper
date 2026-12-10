@@ -5,15 +5,17 @@ tolerance_seconds = 120       # 超過此延遲視為 missed，不補跑
 cli_timeout_seconds = 60
 
 [codex]
+enabled = true                # 控制 Codex 觸發、查券與自動兌換
 model = "gpt-6-luna"
 effort = "none"               # 不支援時自動退回 low
 prompt = "hi"
 
 [claude]
+enabled = true                # 控制 Claude 觸發、查券與自動兌換
 model = "claude-haiku-5-5"
 effort = "low"
 prompt = "hi"
 
 [redemption]
-# 只有 `run-scheduled`（systemd 呼叫）在 enabled=true 時才可能真實兌換
+# 啟用模型的固定排程與一次性 Reset 共用此自動兌換開關
 enabled = true

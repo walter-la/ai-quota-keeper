@@ -56,5 +56,7 @@ Register-ScheduledTask -TaskName "AI Quota Keeper" -Action $action -Trigger $tri
 wsl.exe -d <DISTRO> --user <USER> --cd <PROJECT_ROOT> -- ./ai-quota-keeper status --cached
 wsl.exe -d <DISTRO> --user <USER> --cd <PROJECT_ROOT> -- ./ai-quota-keeper history --limit 10
 ```
-排程時間到之後，`history` 應出現 `來源=scheduled` 的 codex/claude 各一筆。
-驗證時使用上述唯讀指令。`run-scheduled` 和 `run-reset-once` 是正式排程入口，符合條件時可能兌換 Codex 或 Claude 的 Reset 券。
+Windows 備援與 systemd 會讀取同一份 `<PROJECT_ROOT>/config.toml`。
+`[codex]` 和 `[claude]` 的 `enabled` 預設都是 `true`。只啟用 Claude 時，將 `[codex]` 的 `enabled` 設為 `false`，並將 `[claude]` 的 `enabled` 設為 `true`。
+排程執行後，`history` 應只為啟用的模型新增 `來源=scheduled` 紀錄。
+`run-scheduled` 和 `run-reset-once` 是正式排程入口，符合條件時可能兌換已啟用模型的 Reset 券。
