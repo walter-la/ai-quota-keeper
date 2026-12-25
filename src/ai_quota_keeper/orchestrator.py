@@ -76,8 +76,8 @@ class Deps:
                 yield name, factory
 
 
-def _trigger_clis(d: Deps, slot: str | None, source: str) -> list[CliResult]:
-    """各啟用的 CLI 獨立執行。"""
+def _trigger_clis(d: Deps, slot: str | None, source: str, only: tuple[str, ...] | None = None) -> list[CliResult]:
+    """各啟用的 CLI 獨立執行。`only` 可限定要執行的 CLI。"""
     cfg, out = d.cfg, []
     jobs = [("codex", lambda: codex_p.run_hi(cfg.codex, cwd=cfg.workdir_codex,
                                              timeout=cfg.cli_timeout_seconds, env=d.env,
@@ -86,7 +86,7 @@ def _trigger_clis(d: Deps, slot: str | None, source: str) -> list[CliResult]:
                                                timeout=cfg.cli_timeout_seconds, env=d.env,
                                                runner=d.runner, now=d.clock), cfg.claude)]
     for name, job, spec in jobs:
-        if not spec.enabled:
+        if not spec.enabled or (only is not None and name not in only):
             continue
         try:
             r = job()
@@ -102,6 +102,14 @@ def _trigger_clis(d: Deps, slot: str | None, source: str) -> list[CliResult]:
                 r.duration_s, r.error or "")
         out.append(r)
     return out
+
+
+def _refresh_claude_token(d: Deps, slot: str, source: str) -> list[CliResult]:
+    """憑證過期時查券必定失敗，因此先送一次 Claude hi，由 CLI 自行更新憑證。未過期則不執行。"""
+    if not d.cfg.claude.enabled or not claude_p.token_expired(Path(d.env["HOME"]), d.clock()):
+        return []
+    log.info("[Claude] 憑證已過期，先送出 hi 由 CLI 更新")
+    return _trigger_clis(d, slot, source, only=("claude",))
 
 
 def _account_ok(store: StateStore, snap: CreditsSnapshot) -> bool:
@@ -151,9 +159,11 @@ def run_scheduled(d: Deps, mode: str = "production", allow_live: bool = False) -
             write_jsonl(cfg.logs_dir, rec)
             return rec
         try:
+            # 若已為了更新憑證送過 Claude hi，這一班不再重複送。
+            refreshed = _refresh_claude_token(d, sid, "scheduled")
             with _reset_lock(cfg):
                 rec["credits"] = _credits_phase(d, sid, nxt, mode, allow_live)
-            results = _trigger_clis(d, sid, "scheduled")
+            results = _trigger_clis(d, sid, "scheduled", only=("codex",) if refreshed else None) + refreshed
             rec["cli"] = {r.cli: _cli_rec(r, cfg) for r in results}
             ok = all(r.status == CliStatus.SUCCESS for r in results)
             rec["result"] = "success" if ok else "partial_failure"
@@ -309,6 +319,10 @@ def _redeem_scheduled_reset(d: Deps, timer: ResetTimer, unit: str, rec: dict) ->
         return
     provider = timer.provider
     try:
+        if provider == "claude":
+            refreshed = _refresh_claude_token(d, unit, "reset-once")
+            if refreshed:
+                rec["token_refresh"] = _cli_rec(refreshed[0], cfg)
         prov = d.codex_prov() if provider == "codex" else d.claude_prov()
         snap = prov.fetch_credits()
         client = _redemption_client(d, provider, prov, live=True)

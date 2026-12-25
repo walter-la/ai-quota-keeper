@@ -7,6 +7,7 @@ Windows Task Scheduler（選用備援）─────────────�
    orchestrator.run_scheduled
    ├─ current_slot()           容許 120s，超過 → missed（不補跑）
    ├─ global_lock (flock) + StateStore.claim_slot（時段去重、異常結束可接手）
+   ├─ Claude 憑證已過期 → 先執行 claude.run_hi 由 CLI 更新（一次性 Reset 亦同）
    ├─ credits phase（共用 Reset 鎖）
    │   ├─ Codex: AppServer(account/rateLimits/read) → policy.evaluate → redemption.service → client
    │   ├─ Claude: ClaudeResetProvider → policy.evaluate → redemption.service → ClaudeRedemptionClient
@@ -28,4 +29,4 @@ Windows Task Scheduler（選用備援）─────────────�
 | status.py / cli.py | 狀態彙整與管理指令 |
 
 資料：`data/state.db`（0600）、`logs/application.log|error.log|trigger.jsonl`（輪替）。
-Codex 實際使用 CLI 既有登入；Claude 券查詢與兌換只在記憶體讀取 access token（不寫入、不刷新、不離開 api.anthropic.com）。
+Codex 實際使用 CLI 既有登入；Claude 券查詢與兌換只在記憶體讀取 access token（不寫入、不自行刷新、不離開 api.anthropic.com）；過期時由 Claude CLI 更新。

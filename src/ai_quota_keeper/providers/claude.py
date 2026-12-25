@@ -11,7 +11,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -103,6 +103,15 @@ def parse_usage(data: dict, now: datetime) -> CreditsSnapshot:
     total = sum(c.count for c in credits)
     return CreditsSnapshot("claude", True, total, credits, windows,
                            redemption_support="supported")
+
+
+def token_expired(home: Path, now: datetime, margin: timedelta = timedelta(minutes=1)) -> bool:
+    """憑證已過期或即將過期，需要由 Claude CLI 更新。未登入或讀不到憑證時為 False（送 hi 也無法修復）。"""
+    try:
+        exp = json.loads((home / ".claude" / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"]
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+        return False
+    return isinstance(exp, (int, float)) and exp / 1000 <= (now + margin).timestamp()
 
 
 class ClaudeResetProvider:
