@@ -27,7 +27,7 @@ from .state_store import StateStore
 
 log = logging.getLogger("ai_quota_keeper")
 
-# 一次性排程只有一次機會，且 WSL 剛開機時網路可能尚未就緒，因此查券失敗時短暫重試。
+# 一次性排程與錯過班次後的補查都只有一次機會，且 WSL 剛開機時網路可能尚未就緒，因此查券失敗時短暫重試。
 LOOKUP_ATTEMPTS = 3
 LOOKUP_RETRY_DELAY = timedelta(seconds=15)
 
@@ -150,6 +150,8 @@ def run_scheduled(d: Deps, mode: str = "production", allow_live: bool = False) -
         d.store.claim_slot(sid, "missed", now)
         log.warning("時段 %s missed：%s", sid, rec["reason"])
         write_jsonl(cfg.logs_dir, rec)
+        # hi 不補跑，但券仍要補查，否則下一班前到期的券會被錯過。
+        catch_up_resets(d, mode, allow_live)
         return rec
     with global_lock(cfg) as got:
         if not got:
@@ -236,6 +238,8 @@ def _start_timer(d: Deps, timer: ResetTimer, extra: dict) -> dict:
         now = d.clock()
         if now >= timer.expires_at:
             rec.update(result="skipped", reason="建立一次性排程前券已到期")
+        elif reset_active(rec["unit"]):
+            rec.update(result="scheduled", reason="排程已存在")
         else:
             schedule_reset(timer, cfg.root, now, d.env)
             rec["result"] = "scheduled"
@@ -266,10 +270,69 @@ def restore_resets(d: Deps) -> list[dict]:
     return out
 
 
-def _credits_phase(d: Deps, sid: str, nxt: datetime, mode: str, allow_live: bool) -> dict:
+def _lookup_needs_token(store: StateStore, nxt: datetime) -> bool:
+    """最近一次查到的 Claude 券是否可能在 nxt 前到期。無法判斷時為 True。"""
+    s = store.get_snapshot("claude")
+    if s is None or not s["ok"]:
+        return True
+    return s["nearest_expiry"] is not None and datetime.fromisoformat(s["nearest_expiry"]) <= nxt
+
+
+def catch_up_resets(d: Deps, mode: str = "production", allow_live: bool = False) -> dict:
+    """固定班次錯過後只補查 Reset 券：即將到期的直接兌換，其餘補排一次性排程。每班最多成功補查一次。"""
+    cfg = d.cfg
+    slot_dt, in_tol = current_slot(d.clock(), cfg.triggers, cfg.tz, cfg.tolerance_seconds)
+    sid = slot_id(slot_dt)
+    if in_tol and d.store.slot_status(sid, "triggers") is None:
+        # 這一班仍可能由 timer 或 Windows 備援準時啟動，等容許時間結束再判斷。
+        deadline = slot_dt + timedelta(seconds=cfg.tolerance_seconds + 1)
+        sleep((deadline - d.clock()).total_seconds())
+    status = d.store.slot_status(sid, "triggers")
+    if status in ("done", "failed"):
+        return {"result": "skipped", "reason": "此時段已執行過"}
+    if status == "started":
+        with global_lock(cfg) as idle:      # 只確認是否仍在執行，不持有，以免擋住下一班
+            if not idle:
+                return {"result": "skipped", "reason": "固定排程執行中"}
+    if d.store.slot_status(sid, "catch-up") == "done":
+        return {"result": "skipped", "reason": "此時段已補查過"}
+    nxt = next_trigger(slot_dt, cfg.triggers, cfg.tz)
+    rec: dict = {"event": "catch_up", "slot": sid, "started_at": _fmt(d.clock(), cfg),
+                 "next_trigger": _fmt(nxt, cfg), "credits": {}}
+    pending = set(cfg.enabled_providers)
+    if "claude" in pending and claude_p.token_expired(Path(d.env["HOME"]), d.clock()) \
+            and not _lookup_needs_token(d.store, nxt):
+        # 更新憑證需要送 hi，會開始新的 5 小時視窗；已知沒有券快到期時不值得。
+        pending.discard("claude")
+        rec["credits"]["claude"] = {"provider_name": "Claude", "note": "憑證已過期，且已知的券都不會在下一班前到期，不補查"}
+    d.store.claim_slot(sid, "catch-up", d.clock())
+    for attempt in range(1, LOOKUP_ATTEMPTS + 1):
+        if not pending:
+            break
+        if "claude" in pending:
+            refreshed = _refresh_claude_token(d, sid, "catch-up")
+            if refreshed:
+                rec["token_refresh"] = _cli_rec(refreshed[0], cfg)
+        with _reset_lock(cfg):
+            rec["credits"].update(_credits_phase(d, sid, nxt, mode, allow_live, only=pending))
+        pending = {name for name in pending if not rec["credits"][name].get("ok")}
+        if not pending or attempt == LOOKUP_ATTEMPTS or d.clock() + LOOKUP_RETRY_DELAY >= nxt:
+            break
+        sleep(LOOKUP_RETRY_DELAY.total_seconds())
+    rec["result"] = "failed" if pending else "success"
+    d.store.finish_slot(sid, "catch-up", "failed" if pending else "done")
+    write_jsonl(cfg.logs_dir, rec)
+    log.log(logging.WARNING if pending else logging.INFO, "時段 %s 補查 Reset 券 → %s", sid, rec["result"])
+    return rec
+
+
+def _credits_phase(d: Deps, sid: str, nxt: datetime, mode: str, allow_live: bool,
+                   only: set[str] | None = None) -> dict:
     cfg, out = d.cfg, {}
     live = mode == "production" and allow_live and cfg.redemption_enabled
     for provider, make_provider in d.credit_providers():
+        if only is not None and provider not in only:
+            continue
         try:
             prov = make_provider()
             snap = prov.fetch_credits()

@@ -45,7 +45,7 @@ enabled = true
 ./scripts/status.sh | uninstall.sh
 .venv/bin/pytest -v
 ```
-`run-scheduled` 和 `run-reset-once` 僅供排程器呼叫，執行時可能真實兌換 Reset 券。
+`run-scheduled`、`run-reset-once` 和 `run-startup` 僅供排程器或開機服務呼叫，執行時可能真實兌換 Reset 券。
 
 ## 文件
 - [架構](docs/ARCHITECTURE.md)

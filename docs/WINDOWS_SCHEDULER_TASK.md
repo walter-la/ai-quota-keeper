@@ -7,7 +7,7 @@ Ubuntu 的 systemd user timer 已啟用，但 WSL2 在沒有任何 Windows 端�
 此時 Linux timer 無法在 07:00 / 12:05 / 17:10 / 22:15 準時觸發，且依需求 `Persistent=false` 不補跑。
 Windows Task Scheduler 可以在指定時間用 `wsl.exe` 喚起 WSL2 並執行同一個入口。
 
-Windows 備援只負責這四班固定排程。兩班之間的一次性 Reset 必須由 WSL 裡同一個 Linux 使用者的 systemd 管理員建立和執行。若 WSL 或該管理員在執行前重啟，`ai-quota-keeper-restore.service` 會在 WSL 再次啟動時重建排程，但不會主動喚起 WSL。可用 `./ai-quota-keeper logs --resets` 查看建立結果。
+Windows 備援只負責這四班固定排程。兩班之間的一次性 Reset 必須由 WSL 裡同一個 Linux 使用者的 systemd 管理員建立和執行。若 WSL 或該管理員在執行前重啟，`ai-quota-keeper-restore.service` 會在 WSL 再次啟動時重建排程，並補查錯過班次的券，但不會主動喚起 WSL。可用 `./ai-quota-keeper logs --resets` 查看建立結果。
 
 ## 環境事實
 | 項目 | 值 |
@@ -48,7 +48,7 @@ Register-ScheduledTask -TaskName "AI Quota Keeper" -Action $action -Trigger $tri
 1. 全域檔案鎖 `data/run.lock`（`fcntl.flock`）：另一程序執行中 → 記錄 `skipped`。
 2. SQLite 時段去重（`slot_runs`）：同一個時段（例如 `2026-11-17T12:05+08:00`）只會執行一次。
 
-另有 120 秒延遲容許值：遲到超過 120 秒記錄為 `missed`，不補跑。
+另有 120 秒延遲容許值：遲到超過 120 秒記錄為 `missed`，不補跑 `hi`，只補查 Reset 券。
 如仍想只保留單一排程器，可執行 `<PROJECT_ROOT>/scripts/uninstall.sh` 停用 Linux timer（非必要）。
 
 ## 驗證（不會觸發兌換）
@@ -59,4 +59,4 @@ wsl.exe -d <DISTRO> --user <USER> --cd <PROJECT_ROOT> -- ./ai-quota-keeper histo
 Windows 備援與 systemd 會讀取同一份 `<PROJECT_ROOT>/config.toml`。
 `[codex]` 和 `[claude]` 的 `enabled` 預設都是 `true`。只啟用 Claude 時，將 `[codex]` 的 `enabled` 設為 `false`，並將 `[claude]` 的 `enabled` 設為 `true`。
 排程執行後，`history` 應只為啟用的模型新增 `來源=scheduled` 紀錄。
-`run-scheduled` 和 `run-reset-once` 是正式排程入口，符合條件時可能兌換已啟用模型的 Reset 券。
+`run-scheduled`、`run-reset-once` 和 `run-startup` 是正式排程入口，符合條件時可能兌換已啟用模型的 Reset 券。

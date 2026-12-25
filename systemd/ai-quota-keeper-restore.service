@@ -1,11 +1,12 @@
 [Unit]
-Description=AI Quota Keeper：重啟後恢復尚未執行的一次性 Reset 排程
+Description=AI Quota Keeper：啟動後恢復一次性 Reset 排程，並補查錯過班次的券
 
 [Service]
-Type=oneshot
+# 可能等待數分鐘；用 exec 避免拖慢 default.target
+Type=exec
 WorkingDirectory=@PROJECT_ROOT@
-ExecStart=@PROJECT_ROOT@/.venv/bin/python -m ai_quota_keeper restore-resets
-TimeoutStartSec=60
+ExecStart=@PROJECT_ROOT@/.venv/bin/python -m ai_quota_keeper run-startup
+RuntimeMaxSec=600
 # 一次性排程會沿用此 PATH 尋找 CLI
 Environment=PATH=@NODE_BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1

@@ -5,7 +5,7 @@ systemd timer (07:00/12:05/17:10/22:15 Asia/Taipei) ─┐
 Windows Task Scheduler（選用備援）─────────────┴─> ai-quota-keeper run-scheduled
                                                       │
    orchestrator.run_scheduled
-   ├─ current_slot()           容許 120s，超過 → missed（不補跑）
+   ├─ current_slot()           容許 120s，超過 → missed（不補跑 hi，只補查券）
    ├─ global_lock (flock) + StateStore.claim_slot（時段去重、異常結束可接手）
    ├─ Claude 憑證已過期 → 先執行 claude.run_hi 由 CLI 更新（一次性 Reset 亦同）
    ├─ credits phase（共用 Reset 鎖）
@@ -13,7 +13,7 @@ Windows Task Scheduler（選用備援）─────────────�
    │   ├─ Claude: ClaudeResetProvider → policy.evaluate → redemption.service → ClaudeRedemptionClient
    │   └─ 尚未進入到期前 5 分鐘的券 → systemd 使用者一次性 timer
    │       └─ run-reset-once → 重新查券與判斷時間 → redemption.service（只處理 Reset）
-   │       └─ WSL 重啟後：ai-quota-keeper-restore.service → restore-resets → 依 SQLite 重建 timer
+   │       └─ WSL 重啟後：ai-quota-keeper-restore.service → run-startup → 依 SQLite 重建 timer，並補查錯過班次的券
    ├─ codex.run_hi  ─┐ 互相獨立；各自逾時 60s、獨立空白工作目錄、process group 終止
    └─ claude.run_hi ─┘
 ```

@@ -11,7 +11,7 @@ from pathlib import Path
 from .config import Config, load_config
 from .logging_setup import setup_logging
 from .models import CliStatus
-from .orchestrator import Deps, restore_resets, run_reset_once, run_scheduled, run_test_hi
+from .orchestrator import Deps, catch_up_resets, restore_resets, run_reset_once, run_scheduled, run_test_hi
 from .redemption.policy import evaluate
 from .reset_timer import ResetTimer
 from .scheduler import next_trigger, previous_trigger
@@ -129,7 +129,7 @@ def cmd_logs(a, d: Deps) -> int:
                             record = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if (record.get("event") in ("reset_timer", "reset_once")
+                        if (record.get("event") in ("reset_timer", "reset_once", "catch_up")
                                 or (record.get("event") == "scheduled_run" and any(
                                     credit.get("attempts") for credit in record.get("credits", {}).values()))):
                             records.append(record)
@@ -184,6 +184,19 @@ def cmd_restore_resets(a, d: Deps) -> int:
     return int(any(rec["result"] == "failed" for rec in records))
 
 
+def cmd_run_startup(a, d: Deps) -> int:
+    """開機時：先重建遺失的一次性排程，再補查錯過的固定班次。兩者互不影響。"""
+    try:
+        rc = cmd_restore_resets(a, d)
+    except Exception as exc:  # noqa: BLE001
+        print(f"恢復一次性排程失敗: {type(exc).__name__}: {exc}", file=sys.stderr)
+        rc = 1
+    rec = catch_up_resets(d, mode="production", allow_live=True)
+    print(json.dumps({"catch_up": rec["result"], "slot": rec.get("slot"), "reason": rec.get("reason")},
+                     ensure_ascii=False))
+    return int(rc or rec["result"] == "failed")
+
+
 def cmd_repin(a, d: Deps) -> int:
     if not d.cfg.codex.enabled:
         print("Codex 已停用")
@@ -218,7 +231,8 @@ def build_parser() -> argparse.ArgumentParser:
     once.add_argument("provider", choices=("codex", "claude"))
     once.add_argument("expires_at", type=_aware_datetime)
     once.add_argument("next_trigger", type=_aware_datetime)
-    sub.add_parser("restore-resets", help="【開機服務專用】重建重啟後遺失的一次性 Reset 排程（本身不兌換）")
+    sub.add_parser("restore-resets", help="重建重啟後遺失的一次性 Reset 排程（本身不兌換）")
+    sub.add_parser("run-startup", help="【開機服務專用】恢復一次性排程，並補查錯過班次的 Reset 券")
     sub.add_parser("repin-account", help="重新綁定 Codex 帳號")
     return p
 
@@ -226,7 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
 HANDLERS = {"status": cmd_status, "health": cmd_health, "history": cmd_history,
             "credits": cmd_credits, "dry-run": cmd_dry_run, "test-hi": cmd_test_hi,
             "logs": cmd_logs, "run-scheduled": cmd_run_scheduled, "run-reset-once": cmd_run_reset_once,
-            "restore-resets": cmd_restore_resets, "repin-account": cmd_repin}
+            "restore-resets": cmd_restore_resets, "run-startup": cmd_run_startup,
+            "repin-account": cmd_repin}
 
 
 def main(argv: list[str] | None = None, deps: Deps | None = None) -> int:

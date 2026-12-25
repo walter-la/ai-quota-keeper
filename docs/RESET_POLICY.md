@@ -13,9 +13,13 @@
 - 無到期時間、僅有總數無明細、讀取失敗、種類不符、帳號與綁定不符 → 保守不兌換並記錄原因。
 - 多張券依 `expires_at` 由早到晚（同時到期以 id 排序）；每次嘗試後重新查詢；僅在 `reset` 成功且仍有已使用額度時才考慮下一張。
 - `ai-quota-keeper logs --resets` 可查排程建立結果、預定與實際執行時間、判斷及兌換結果。
-- 一次性排程由目前的 systemd 使用者管理員保管，重啟管理員或 WSL 後會消失，因此同時記錄在 SQLite（`reset_timers`）。開機服務 `ai-quota-keeper-restore.service` 執行 `restore-resets` 重建尚未執行的排程；已過預定時間但券未到期時立即執行。恢復本身不查券、不兌換。重啟時券已到期則記錄跳過。
+- 一次性排程由目前的 systemd 使用者管理員保管，重啟管理員或 WSL 後會消失，因此同時記錄在 SQLite（`reset_timers`）。開機服務 `ai-quota-keeper-restore.service` 執行 `run-startup`，先重建尚未執行的排程（等同 `restore-resets`）；已過預定時間但券未到期時立即執行。恢復本身不查券、不兌換。重啟時券已到期則記錄跳過。
 - 一次性排程查券失敗時（例如剛開機網路未就緒），每 15 秒重試，最多共 3 次，且不超過券的到期時間。
-- 限制：WSL 在固定班次當下未執行時，該班不補跑，也就不會為該班才需要處理的券建立排程。
+- 固定班次錯過時（WSL 未執行、電腦睡眠或執行中斷），`hi` 不補跑，但會在 WSL 啟動或 timer 遲到觸發時補查一次券，依相同規則立即兌換或補排一次性排程。
+  - 在班次的 120 秒容許時間內啟動時，先等時間結束，讓固定排程優先執行。該班已完成則不補查。
+  - 查券失敗時每 15 秒重試，最多共 3 次。仍失敗則記錄 `failed`，下次啟動可再補查。
+  - Claude 憑證已過期時，只有最近紀錄顯示可能有券在下一班前到期（或無法判斷）才送 `hi` 更新憑證，避免不必要地開始新的 5 小時視窗。
+- 限制：券到期前 WSL 都沒有執行時無法兌換，本系統不會主動喚起 WSL。
 
 ## 冪等與不確定結果
 - 每次兌換先寫入 SQLite（`redemptions`，state=pending）再呼叫 consume。
@@ -24,7 +28,7 @@
 - `timeout` / `authError` / `unexpected` → 結果不確定，保持 pending；下次**重用同一把 idempotency key**。
 
 ## 防止誤兌換（多層）
-1. 只有 `run-scheduled`（固定排程）和 `run-reset-once`（一次性排程）會建立可真實兌換的 client。
+1. 只有 `run-scheduled`（固定排程）、`run-reset-once`（一次性排程）和 `run-startup`（開機服務）會建立可真實兌換的 client。
 2. `status / credits / dry-run / test-hi / history / logs / health / restore-resets / install` 不建立任何可兌換 client。
 3. `LiveRedemptionClient` 在 pytest 執行中或設定 `AI_QUOTA_KEEPER_FORBID_CONSUME` 時一律拒絕。
 4. 測試 fixture 會封鎖真實 `codex app-server` 啟動。

@@ -28,7 +28,7 @@ def _forbid_live(monkeypatch):
         raise AssertionError("測試中不得啟動真實 app-server 或 systemd 排程")
     monkeypatch.setattr(appserver.StdioTransport, "__init__", boom)
     monkeypatch.setattr(orchestrator, "schedule_reset", boom)
-    monkeypatch.setattr(orchestrator, "reset_active", boom)
+    monkeypatch.setattr(orchestrator, "reset_active", lambda unit: False)
     monkeypatch.setattr(orchestrator, "sleep", boom)
 
 
