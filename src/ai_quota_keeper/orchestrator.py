@@ -6,7 +6,7 @@ import logging
 import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import sleep
 from typing import Callable, Iterator
@@ -20,12 +20,16 @@ from .providers.reset_protocol import ResetProvider
 from .redemption.client import DryRunClient, RedemptionClient
 from .redemption.policy import evaluate
 from .redemption.service import RedemptionReport, run_redemption
-from .reset_timer import ResetTimer, schedule_reset
+from .reset_timer import ResetTimer, reset_active, schedule_reset
 from .runner import CommandRunner, resolve_env, subprocess_runner
 from .scheduler import current_slot, next_trigger, slot_id, system_clock
 from .state_store import StateStore
 
 log = logging.getLogger("ai_quota_keeper")
+
+# 一次性排程只有一次機會，且 WSL 剛開機時網路可能尚未就緒，因此查券失敗時短暫重試。
+LOOKUP_ATTEMPTS = 3
+LOOKUP_RETRY_DELAY = timedelta(seconds=15)
 
 
 @contextmanager
@@ -215,11 +219,16 @@ def _plan_resets(d: Deps, provider: str, snap: CreditsSnapshot, nxt: datetime) -
 
 
 def _register_reset(d: Deps, timer: ResetTimer, credit_ids: list[str], slot: str) -> None:
+    d.store.save_reset_timer(timer.unit_name(d.cfg.root), timer.provider, timer.expires_at, timer.next_trigger)
+    _start_timer(d, timer, {"event": "reset_timer", "slot": slot,
+                            "credits": [credit_id[-6:] for credit_id in credit_ids]})
+
+
+def _start_timer(d: Deps, timer: ResetTimer, extra: dict) -> dict:
     cfg = d.cfg
     rec = {
-        "event": "reset_timer", "slot": slot, "provider": timer.provider,
-        "provider_name": timer.provider.capitalize(),
-        "unit": timer.unit_name(cfg.root), "credits": [credit_id[-6:] for credit_id in credit_ids],
+        **extra, "provider": timer.provider, "provider_name": timer.provider.capitalize(),
+        "unit": timer.unit_name(cfg.root),
         "expires_at": timer.expires_at.astimezone(cfg.tz).isoformat(),
         "scheduled_at": timer.scheduled_at.astimezone(cfg.tz).isoformat(), "next_trigger": _fmt(timer.next_trigger, cfg),
     }
@@ -236,6 +245,25 @@ def _register_reset(d: Deps, timer: ResetTimer, credit_ids: list[str], slot: str
     logger = log.warning if rec["result"] != "scheduled" else log.info
     logger("[%s] Reset 排程 %s %s → %s %s", timer.provider.capitalize(), rec["unit"], rec["scheduled_at"],
            rec["result"], rec.get("reason", ""))
+    return rec
+
+
+def restore_resets(d: Deps) -> list[dict]:
+    """WSL 或 systemd 使用者管理員重啟後，重建尚未執行的一次性排程。本身不查券、不兌換。"""
+    out = []
+    with _reset_lock(d.cfg):
+        for row in d.store.reset_timers():
+            unit, provider = row["unit"], row["provider"]
+            timer = ResetTimer(provider, datetime.fromisoformat(row["expires_at"]),
+                               datetime.fromisoformat(row["next_trigger"]))
+            if d.clock() < timer.expires_at and (provider not in d.cfg.enabled_providers or reset_active(unit)):
+                continue
+            # 執行到一半被重啟中斷時，不等待一般的接手時間，以免券先到期。
+            d.store.release_started_slot(unit, "reset-once")
+            out.append(_start_timer(d, timer, {"event": "reset_timer", "slot": "restore"}))
+            if out[-1]["result"] == "skipped":
+                d.store.delete_reset_timer(unit)
+    return out
 
 
 def _credits_phase(d: Deps, sid: str, nxt: datetime, mode: str, allow_live: bool) -> dict:
@@ -293,6 +321,7 @@ def run_reset_once(d: Deps, timer: ResetTimer) -> dict:
                 _redeem_scheduled_reset(d, timer, unit, rec)
     except Exception as exc:  # noqa: BLE001
         rec.update(result="failed", reason=f"{type(exc).__name__}: {exc}")
+    d.store.delete_reset_timer(unit)
     rec["finished_at"] = d.clock().astimezone(cfg.tz).isoformat()
     write_jsonl(cfg.logs_dir, rec)
     logger = log.warning if rec["result"] == "failed" else log.info
@@ -319,12 +348,17 @@ def _redeem_scheduled_reset(d: Deps, timer: ResetTimer, unit: str, rec: dict) ->
         return
     provider = timer.provider
     try:
-        if provider == "claude":
-            refreshed = _refresh_claude_token(d, unit, "reset-once")
-            if refreshed:
-                rec["token_refresh"] = _cli_rec(refreshed[0], cfg)
-        prov = d.codex_prov() if provider == "codex" else d.claude_prov()
-        snap = prov.fetch_credits()
+        for attempt in range(1, LOOKUP_ATTEMPTS + 1):
+            if provider == "claude":
+                refreshed = _refresh_claude_token(d, unit, "reset-once")
+                if refreshed:
+                    rec["token_refresh"] = _cli_rec(refreshed[0], cfg)
+            prov = d.codex_prov() if provider == "codex" else d.claude_prov()
+            snap = prov.fetch_credits()
+            rec["lookup_attempts"] = attempt
+            if snap.ok or attempt == LOOKUP_ATTEMPTS or d.clock() + LOOKUP_RETRY_DELAY >= timer.expires_at:
+                break
+            sleep(LOOKUP_RETRY_DELAY.total_seconds())
         client = _redemption_client(d, provider, prov, live=True)
         rep = run_redemption(provider, prov.fetch_credits, client, d.store, d.clock, unit, nxt,
                              account_ok=_account_ok(d.store, snap), initial_snapshot=snap,

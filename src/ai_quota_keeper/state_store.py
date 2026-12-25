@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS snapshots(
   provider TEXT PRIMARY KEY, taken_at TEXT, ok INTEGER, available_count INTEGER,
   nearest_expiry TEXT, error TEXT);
+CREATE TABLE IF NOT EXISTS reset_timers(
+  unit TEXT PRIMARY KEY, provider TEXT NOT NULL, expires_at TEXT NOT NULL, next_trigger TEXT NOT NULL);
 """
 
 STALE_AFTER_S = 600  # 'started' 超過此秒數視為行程異常結束，可接手
@@ -73,6 +75,25 @@ class StateStore:
         with closing(self._c()) as c:
             c.execute("UPDATE slot_runs SET status=?, finished_at=?, detail=COALESCE(?,detail) "
                       "WHERE slot=? AND kind=?", (status, _now(), detail, slot, kind))
+
+    def release_started_slot(self, slot: str, kind: str) -> None:
+        """清除中斷執行留下的 started，讓同一工作可立即重跑。呼叫端須先確認該工作已不在執行。"""
+        with closing(self._c()) as c:
+            c.execute("DELETE FROM slot_runs WHERE slot=? AND kind=? AND status='started'", (slot, kind))
+
+    # ---- 一次性 Reset 排程（systemd transient timer 重啟後會消失，據此重建）----
+    def save_reset_timer(self, unit: str, provider: str, expires_at: datetime, next_trigger: datetime) -> None:
+        with closing(self._c()) as c:
+            c.execute("INSERT OR REPLACE INTO reset_timers VALUES(?,?,?,?)",
+                      (unit, provider, expires_at.isoformat(), next_trigger.isoformat()))
+
+    def delete_reset_timer(self, unit: str) -> None:
+        with closing(self._c()) as c:
+            c.execute("DELETE FROM reset_timers WHERE unit=?", (unit,))
+
+    def reset_timers(self) -> list[sqlite3.Row]:
+        with closing(self._c()) as c:
+            return c.execute("SELECT * FROM reset_timers ORDER BY expires_at, unit").fetchall()
 
     def slot_status(self, slot: str, kind: str) -> str | None:
         with closing(self._c()) as c:

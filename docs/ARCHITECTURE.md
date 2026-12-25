@@ -13,6 +13,7 @@ Windows Task Scheduler（選用備援）─────────────�
    │   ├─ Claude: ClaudeResetProvider → policy.evaluate → redemption.service → ClaudeRedemptionClient
    │   └─ 尚未進入到期前 5 分鐘的券 → systemd 使用者一次性 timer
    │       └─ run-reset-once → 重新查券與判斷時間 → redemption.service（只處理 Reset）
+   │       └─ WSL 重啟後：ai-quota-keeper-restore.service → restore-resets → 依 SQLite 重建 timer
    ├─ codex.run_hi  ─┐ 互相獨立；各自逾時 60s、獨立空白工作目錄、process group 終止
    └─ claude.run_hi ─┘
 ```
@@ -24,7 +25,7 @@ Windows Task Scheduler（選用備援）─────────────�
 | providers/ | codex / claude 的 hi 指令與券查詢 |
 | appserver.py | JSON-RPC stdio 客戶端（握手、id 配對、逾時、生命週期） |
 | redemption/ | policy（決策）、service（流程+持久化）、client（Live/DryRun/Unsupported）、mock |
-| state_store.py | SQLite：slot_runs、runs、redemptions、snapshots、meta |
+| state_store.py | SQLite：slot_runs、runs、redemptions、reset_timers、snapshots、meta |
 | logging_setup.py | 輪替日誌 + trigger.jsonl + token 遮罩 |
 | status.py / cli.py | 狀態彙整與管理指令 |
 

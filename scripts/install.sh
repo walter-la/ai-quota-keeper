@@ -10,7 +10,7 @@ systemctl --user is-system-running >/dev/null 2>&1 || systemctl --user show-envi
   || { echo "systemctl --user 不可用（需 WSL systemd 並啟用 linger：sudo loginctl enable-linger $USER）"; exit 1; }
 
 mkdir -p "$UNIT_DIR" "$ROOT/data" "$ROOT/logs"
-for u in ai-quota-keeper.service ai-quota-keeper.timer; do
+for u in ai-quota-keeper.service ai-quota-keeper.timer ai-quota-keeper-restore.service; do
   sed -e "s|@PROJECT_ROOT@|$ROOT|g" -e "s|@NODE_BIN@|$NODE_BIN|g" "$ROOT/systemd/$u" > "$UNIT_DIR/$u"
 done
 
@@ -18,10 +18,11 @@ echo "== 驗證 OnCalendar =="
 while IFS= read -r calendar; do
   systemd-analyze calendar "$calendar"
 done < <(sed -n 's/^OnCalendar=//p' "$UNIT_DIR/ai-quota-keeper.timer")
-systemd-analyze --user verify "$UNIT_DIR/ai-quota-keeper.service" "$UNIT_DIR/ai-quota-keeper.timer"
+systemd-analyze --user verify "$UNIT_DIR/ai-quota-keeper.service" "$UNIT_DIR/ai-quota-keeper.timer" \
+  "$UNIT_DIR/ai-quota-keeper-restore.service"
 
 systemctl --user daemon-reload
-systemctl --user enable ai-quota-keeper.timer
+systemctl --user enable ai-quota-keeper.timer ai-quota-keeper-restore.service
 systemctl --user restart ai-quota-keeper.timer
 echo "== timer 狀態 =="
 systemctl --user is-enabled ai-quota-keeper.timer

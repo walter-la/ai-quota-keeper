@@ -1,0 +1,14 @@
+[Unit]
+Description=AI Quota Keeper：重啟後恢復尚未執行的一次性 Reset 排程
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT_ROOT@
+ExecStart=@PROJECT_ROOT@/.venv/bin/python -m ai_quota_keeper restore-resets
+TimeoutStartSec=60
+# 一次性排程會沿用此 PATH 尋找 CLI
+Environment=PATH=@NODE_BIN@:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

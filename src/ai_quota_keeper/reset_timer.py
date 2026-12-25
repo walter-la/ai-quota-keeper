@@ -28,6 +28,13 @@ class ResetTimer:
         return f"ai-quota-keeper-reset-{key}"
 
 
+def reset_active(unit: str) -> bool:
+    """一次性排程仍在等待，或其工作正在執行。"""
+    result = subprocess.run(["systemctl", "--user", "is-active", f"{unit}.timer", f"{unit}.service"],
+                            capture_output=True, text=True, timeout=8, stdin=subprocess.DEVNULL)
+    return any(state in ("active", "activating") for state in result.stdout.split())
+
+
 def schedule_reset(timer: ResetTimer, root: Path, now: datetime, env: dict[str, str]) -> None:
     remaining = timer.scheduled_at - now
     if remaining <= timedelta(seconds=10):
@@ -39,7 +46,7 @@ def schedule_reset(timer: ResetTimer, root: Path, now: datetime, env: dict[str, 
     cmd = ["systemd-run", "--user", "--collect", "--quiet", "--expand-environment=no",
            f"--unit={timer.unit_name(root)}", f"--working-directory={root}", when,
            "--timer-property=AccuracySec=1ms", "--timer-property=RemainAfterElapse=no",
-           "--property=TimeoutStartSec=300s",
+           "--property=TimeoutStartSec=360s",
            "--service-type=oneshot", "--setenv=PYTHONUNBUFFERED=1"]
     for key in ("PATH", "CODEX_HOME", "AI_QUOTA_KEEPER_FORBID_CONSUME"):
         if key in env:

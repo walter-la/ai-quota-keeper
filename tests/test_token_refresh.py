@@ -79,11 +79,30 @@ def test_once_with_valid_token_sends_no_hi(start):
     assert rec["result"] == "attempted" and "token_refresh" not in rec and not login.names
 
 
-def test_once_refresh_failure_does_not_redeem(start):
+def test_once_refresh_failure_does_not_redeem(start, monkeypatch):
     login, deps = start(TIMER.scheduled_at, SLOT, cli_ok=False)
+    waits = []
+    monkeypatch.setattr(orchestrator, "sleep", waits.append)
     rec = orchestrator.run_reset_once(deps, TIMER)
     assert rec["result"] == "failed" and rec["token_refresh"]["status"] == "FAILED"
-    assert login.names == ["claude"] and not deps.claude_client.calls
+    assert login.names == ["claude"] * 3 and waits == [15, 15] and not deps.claude_client.calls
+
+
+def test_once_retries_until_network_is_ready(start, monkeypatch):
+    login, deps = start(TIMER.scheduled_at, SLOT, cli_ok=False)
+
+    def network_up(seconds):
+        deps.clock.t += timedelta(seconds=seconds)
+        login.cli_ok = True
+    monkeypatch.setattr(orchestrator, "sleep", network_up)
+    rec = orchestrator.run_reset_once(deps, TIMER)
+    assert rec["result"] == "attempted" and rec["lookup_attempts"] == 2
+    assert len(deps.claude_client.calls) == 1
+
+
+def test_once_does_not_wait_past_expiry(start):
+    login, deps = start(EXPIRES - timedelta(seconds=15), SLOT, cli_ok=False)
+    assert orchestrator.run_reset_once(deps, TIMER)["lookup_attempts"] == 1
 
 
 def test_fixed_slot_refreshes_first_and_sends_one_hi(start, monkeypatch):

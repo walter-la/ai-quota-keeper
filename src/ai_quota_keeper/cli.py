@@ -11,7 +11,7 @@ from pathlib import Path
 from .config import Config, load_config
 from .logging_setup import setup_logging
 from .models import CliStatus
-from .orchestrator import Deps, run_reset_once, run_scheduled, run_test_hi
+from .orchestrator import Deps, restore_resets, run_reset_once, run_scheduled, run_test_hi
 from .redemption.policy import evaluate
 from .reset_timer import ResetTimer
 from .scheduler import next_trigger, previous_trigger
@@ -174,6 +174,16 @@ def cmd_run_reset_once(a, d: Deps) -> int:
     return int(rec["result"] == "failed")
 
 
+def cmd_restore_resets(a, d: Deps) -> int:
+    records = restore_resets(d)
+    for rec in records:
+        print(json.dumps({k: rec.get(k) for k in ("unit", "provider_name", "scheduled_at", "result", "reason")},
+                         ensure_ascii=False))
+    if not records:
+        print("(沒有需要恢復的一次性 Reset 排程)")
+    return int(any(rec["result"] == "failed" for rec in records))
+
+
 def cmd_repin(a, d: Deps) -> int:
     if not d.cfg.codex.enabled:
         print("Codex 已停用")
@@ -208,6 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
     once.add_argument("provider", choices=("codex", "claude"))
     once.add_argument("expires_at", type=_aware_datetime)
     once.add_argument("next_trigger", type=_aware_datetime)
+    sub.add_parser("restore-resets", help="【開機服務專用】重建重啟後遺失的一次性 Reset 排程（本身不兌換）")
     sub.add_parser("repin-account", help="重新綁定 Codex 帳號")
     return p
 
@@ -215,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
 HANDLERS = {"status": cmd_status, "health": cmd_health, "history": cmd_history,
             "credits": cmd_credits, "dry-run": cmd_dry_run, "test-hi": cmd_test_hi,
             "logs": cmd_logs, "run-scheduled": cmd_run_scheduled, "run-reset-once": cmd_run_reset_once,
-            "repin-account": cmd_repin}
+            "restore-resets": cmd_restore_resets, "repin-account": cmd_repin}
 
 
 def main(argv: list[str] | None = None, deps: Deps | None = None) -> int:
